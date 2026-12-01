@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0-rc.1 — 2026-12-01
+
+This release candidate adds Git setup for new projects and a folder browser in DeepSeek Harness Web. The packaged plugin was tested on DeepSeek Harness 0.2.1-rc.2, 0.2.2-rc.5 and 0.2.3-alpha.3, with signed-in model tests on Linux Web 0.2.1-rc.2.
+
+- New: creating a project in a folder outside Git offers to initialize a repository. The card uses the saved project folder and asks for confirmation. Make a first commit before creating a worktree.
+- New: the Web project dialog can browse and select a folder or take a typed path.
+- Fix: deleting an archived project brings back the conversations it hid and keeps separately archived threads hidden. If a session cannot be restored, the project stays available for retry.
+- Fix: after cleaning up a worktree, confirm the switch back to the project folder before continuing and resend your message. Historical reports keep the old branch.
+- Fix: you can stop a turn that a finished background job woke before the thread reports. If another thread reports in that window, the coordinator gets the reports together.
+- Fix: the sidebar counts each waiting thread once and labels an approval or question in the main conversation separately. Notification permission is requested when you enable notifications.
+- The host rejects expired proposals and cleans old records in batches while keeping queued proposals and those linked to threads. Project lists and usage reads do less repeated work.
+- The package check accepts npm 11 and 12 output, and the published plugin registers `/thread` without the commands brand subpath removed in DeepSeek Harness 0.2.3.
+
 ## 0.2.0 — 2026-11-10
 
 Tested on DeepSeek Harness 0.2.2-rc.1, with a new option that opens threads without the confirmation card and two fixes for threads that DeepSeek Harness wakes on its own. The same `dsh plugin add` command upgrades from 0.1.x; projects and threads are kept.

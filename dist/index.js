@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { isAbsolute, join } from "node:path";
-import { CommandDefinitionId } from "@deepseek-ai/dsh-commands/brand";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
@@ -1730,7 +1729,7 @@ var ThreadManager = class {
 */
 function registerThreadCommand(ctx, manager, packageName) {
 	ctx.commands.register({
-		definitionId: CommandDefinitionId(packageName),
+		definitionId: packageName,
 		name: "thread",
 		description: "Open a thread / 开一个讨论串: /thread [-w] <task>; /thread stop <n>; /thread cleanup",
 		input: { hint: "[-w] <task> | stop <n> | cleanup" },

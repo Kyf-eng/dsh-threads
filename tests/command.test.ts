@@ -9,10 +9,11 @@ type Handler = (input: { agent: { id: string }; rawInput: string }) => Promise<R
 /** Register /thread on a fake context and return its handler, run as `agentId`. */
 function command(manager: ReturnType<typeof setup>['manager']) {
   let handler: Handler | undefined
-  let name = ''
-  const ctx = { commands: { register: (definition: { name: string; handler: Handler }) => { name = definition.name; handler = definition.handler } } }
+  const ctx = { commands: { register: (definition: { name: string; definitionId: string; handler: Handler }) => {
+    expect(definition).toMatchObject({ name: 'thread', definitionId: '@kyf-eng/dsh-threads' })
+    handler = definition.handler
+  } } }
   registerThreadCommand(ctx as unknown as Context, manager, '@kyf-eng/dsh-threads')
-  expect(name).toBe('thread')
   return (rawInput: string, agentId = 'main') => handler!({ agent: { id: agentId }, rawInput })
 }
 

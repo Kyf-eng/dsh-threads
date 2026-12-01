@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
+import type { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
 import { type ThreadManager, ThreadError, titleFrom } from './manager.ts'
 import { msg } from './messages.ts'
 
@@ -10,7 +10,8 @@ import { msg } from './messages.ts'
  */
 export function registerThreadCommand(ctx: Context, manager: ThreadManager, packageName: string): void {
   ctx.commands.register({
-    definitionId: CommandDefinitionId(packageName),
+    // The DSH brand is a string at runtime.
+    definitionId: packageName as CommandDefinitionId,
     name: 'thread',
     // Registered once, before any browser says which language it uses: both languages.
     description: 'Open a thread / 开一个讨论串: /thread [-w] <task>; /thread stop <n>; /thread cleanup',

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0-rc.2 — 2026-12-01
+
+Fixes sidebar layout and plugin loading on newer DeepSeek Harness versions. Verified on Linux Web with 0.2.1-rc.2, 0.2.2-rc.5, and 0.2.3-alpha.3.
+
+- The Projects section sits between the navigation and Workspaces, even after you unpin the Projects launcher.
+- Projects scroll with the host sidebar so you can reach the end of long project lists in short windows.
+- The plugin uses the separate session status service in DeepSeek Harness 0.2.3-alpha.3 so the browser UI loads.
+
 ## 0.3.0-rc.1 — 2026-12-01
 
 This release candidate adds Git setup for new projects and a folder browser in DeepSeek Harness Web. The packaged plugin was tested on DeepSeek Harness 0.2.1-rc.2, 0.2.2-rc.5 and 0.2.3-alpha.3, with signed-in model tests on Linux Web 0.2.1-rc.2.

@@ -835,5 +835,57 @@ describe('proposals', () => {
     expect(t.manager.proposals('main').map((p) => p.id)).toEqual([b!.id])
     await t.store.putProposal({ ...b!, expiresAt: '2000-01-01T00:00:00.000Z' })
     expect(t.manager.proposals('main')).toEqual([])
+    expect(await t.manager.startProposals('main', [b!.id])).toEqual([])
+    expect(t.store.proposal(b!.id)?.state).toBe('pending')
+    expect(t.store.threads()).toEqual([])
+  })
+
+  it('serializes concurrent start and dismiss requests for the same proposals', async () => {
+    const t = setup({ maxRunning: 1 }, { slowWrites: true })
+    const [first, second] = await t.manager.propose('main', [{ title: 'A', task: 'a' }, { title: 'B', task: 'b' }])
+    await Promise.all([
+      t.manager.startProposals('main', [first!.id, first!.id, second!.id]),
+      t.manager.dismissProposals('main', [first!.id, second!.id]),
+      t.manager.startProposals('main', [first!.id, second!.id]),
+    ])
+    expect(t.store.proposal(first!.id)?.state).toBe('started')
+    expect(t.store.proposal(second!.id)?.state).toBe('dismissed')
+    expect(t.store.threads()).toHaveLength(1)
+  })
+
+  it('does not create a second thread when recording a proposal start fails after opening', async () => {
+    const t = setup({ maxRunning: 1 })
+    const [proposal] = await t.manager.propose('main', [{ title: 'A', task: 'a' }])
+    const putProposal = t.store.putProposal
+    let fail = true
+    t.store.putProposal = async (record) => {
+      if (record.state === 'started' && fail) throw new Error('storage unavailable')
+      await putProposal(record)
+    }
+    await expect(t.manager.startProposals('main', [proposal!.id])).rejects.toThrow('storage unavailable')
+    expect(t.store.proposal(proposal!.id)?.state).toBe('queued')
+    expect(t.store.threads()).toHaveLength(1)
+    fail = false
+    await expect(t.manager.startProposals('main', [proposal!.id])).resolves.toMatchObject([{ state: 'started' }])
+    expect(t.store.threads()).toHaveLength(1)
+  })
+
+  it('prunes old unreferenced records in bounded batches and keeps queued or linked records', async () => {
+    const t = setup()
+    const thread = await t.manager.open('main', { title: 'A', task: 'a', initiation: 'user_asked' })
+    const [record] = await t.manager.propose('main', [{ title: 'B', task: 'b' }])
+    const old = { ...record!, expiresAt: '2000-01-01T00:00:00.000Z' }
+    for (let i = 0; i < 33; i += 1) {
+      await t.store.putProposal({ ...old, id: `old-${i}`, state: i % 2 === 0 ? 'dismissed' : 'pending' })
+    }
+    await t.store.putProposal({ ...old, id: 'queued-old', state: 'queued' })
+    await t.store.putProposal({ ...old, id: 'linked-old', state: 'started', threadId: thread.id })
+    await t.store.putProposal({ ...old, id: 'unlinked-old', state: 'started', threadId: 'deleted-session' })
+    await t.store.putProposal({ ...old, id: 'settled-recently', state: 'dismissed', settledAt: '2026-10-23T00:00:00.000Z' })
+    await t.manager.recover()
+    expect(t.store.proposals().filter((p) => p.id.startsWith('old-'))).toHaveLength(1)
+    await t.manager.propose('main', [{ title: 'C', task: 'c' }])
+    expect(t.store.proposals().filter((p) => p.expiresAt === old.expiresAt).map((p) => p.id))
+      .toEqual(['queued-old', 'linked-old', 'settled-recently'])
   })
 })

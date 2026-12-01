@@ -18,7 +18,7 @@ describe('stored records from earlier versions', () => {
       status: 'idle', round: null, roundStartSeq: 3, roundStartedAt: '2026-10-23T20:00:00.000Z',
       lastReport: report, error: null, createdAt: '2026-10-23T20:00:00.000Z', updatedAt: '2026-10-23T20:00:00.000Z',
     }
-    expect(table('threads').parse(m1)).toEqual({ ...m1, resolved: false, archived: false, userMessages: [], worktree: null, reminder: null, stopped: false, lastRound: null, late: false })
+    expect(table('threads').parse(m1)).toEqual({ ...m1, proposalId: null, resolved: false, archived: false, userMessages: [], worktree: null, reminder: null, stopped: false, lastRound: null, late: false })
   })
 
   it('reads a worktree written before subfolders were recorded', () => {
@@ -47,7 +47,7 @@ describe('stored records from earlier versions', () => {
 
   it('reads an M2c proposal with today\'s defaults', () => {
     const m2c = { id: 'proposal-1', mainSessionId: 'm', title: 't', task: 'x', state: 'queued', threadId: null, createdAt: '', expiresAt: '' }
-    expect(table('proposals').parse(m2c)).toEqual({ ...m2c, worktree: false })
+    expect(table('proposals').parse(m2c)).toEqual({ ...m2c, worktree: false, settledAt: null })
   })
 })
 

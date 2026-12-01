@@ -14,6 +14,8 @@ const CARD_SUMMARY_MAX = 160
 const CARD_FILES_MAX = 4
 /** The user's latest messages in one thread round kept for its report. */
 const USER_MESSAGES_MAX = 5
+const PROPOSAL_HISTORY_MS = 30 * 86_400_000
+const PROPOSAL_PRUNE_BATCH = 32
 
 function cardOf(thread: Pick<ThreadRecord, 'id' | 'n' | 'title' | 'worktree'>): ThreadCardInfo {
   const card: ThreadCardInfo = { threadId: thread.id, n: thread.n, title: thread.title }
@@ -207,11 +209,15 @@ export class ThreadManager {
   private opening<T>(mainSessionId: string, task: () => Promise<T>): Promise<T> {
     const previous = this.openings.get(mainSessionId) ?? Promise.resolve()
     const next = previous.then(task, task)
-    this.openings.set(mainSessionId, next.catch(() => undefined))
+    const tail = next.catch(() => undefined)
+    this.openings.set(mainSessionId, tail)
+    void tail.then(() => {
+      if (this.openings.get(mainSessionId) === tail) this.openings.delete(mainSessionId)
+    })
     return next
   }
 
-  private async openNow(mainSessionId: string, input: OpenInput): Promise<ThreadRecord> {
+  private async openNow(mainSessionId: string, input: OpenInput, proposalId: string | null = null): Promise<ThreadRecord> {
     const { store, host, config, now } = this.deps
     if (this.isThread(mainSessionId)) throw new ThreadError(msg().noNestedThreads)
     if (!this.isDispatcher(mainSessionId)) throw new ThreadError(msg().notAProject)
@@ -249,6 +255,7 @@ export class ThreadManager {
     let record: ThreadRecord = {
       id, mainSessionId, n, title, task,
       initiation: input.initiation,
+      proposalId,
       status: 'starting',
       resolved: false,
       archived: false,
@@ -351,6 +358,7 @@ export class ThreadManager {
     for (const main of store.mains()) {
       if (main.pendingNotes.length > 0) await this.flush(main.id)
     }
+    await this.pruneProposalHistory()
   }
 
   /**
@@ -512,54 +520,101 @@ export class ThreadManager {
       expiresAt,
     }))
     for (const record of records) await store.putProposal(record)
+    await this.pruneProposalHistory(mainSessionId)
     return records
   }
 
   /** Proposals still waiting for the user (pending) or for a free slot (queued). Expired ones are dropped. */
   proposals(mainSessionId: string): ProposalRecord[] {
-    const now = this.deps.now()
+    const now = Date.parse(this.deps.now())
     return this.deps.store.proposalsOf(mainSessionId)
-      .filter((p) => (p.state === 'pending' && p.expiresAt > now) || p.state === 'queued')
+      .filter((p) => (p.state === 'pending' && Date.parse(p.expiresAt) > now) || p.state === 'queued')
   }
 
   /** The user picked proposals: open as many as the running limit allows, queue the rest. */
-  async startProposals(mainSessionId: string, ids: readonly string[]): Promise<ProposalRecord[]> {
+  startProposals(mainSessionId: string, ids: readonly string[]): Promise<ProposalRecord[]> {
     const { store } = this.deps
-    for (const id of ids) {
-      const proposal = store.proposal(id)
-      if (proposal === undefined || proposal.mainSessionId !== mainSessionId || proposal.state !== 'pending') continue
-      await store.putProposal({ ...proposal, state: 'queued' })
-    }
-    await this.drainQueue(mainSessionId)
-    return ids.flatMap((id) => {
-      const proposal = store.proposal(id)
-      return proposal === undefined ? [] : [proposal]
+    return this.opening(mainSessionId, async () => {
+      if (!this.isDispatcher(mainSessionId)) return []
+      const now = Date.parse(this.deps.now())
+      const accepted: string[] = []
+      for (const id of new Set(ids)) {
+        const proposal = store.proposal(id)
+        if (proposal === undefined || proposal.mainSessionId !== mainSessionId || proposal.state === 'dismissed') continue
+        if (proposal.state === 'pending') {
+          if (!(Date.parse(proposal.expiresAt) > now)) continue
+          await store.putProposal({ ...proposal, state: 'queued' })
+        }
+        accepted.push(id)
+      }
+      if (accepted.length > 0) await this.drainQueueNow(mainSessionId)
+      return accepted.flatMap((id) => store.proposal(id) ?? [])
     })
   }
 
-  async dismissProposals(mainSessionId: string, ids: readonly string[]): Promise<void> {
-    for (const id of ids) {
-      const proposal = this.deps.store.proposal(id)
-      if (proposal === undefined || proposal.mainSessionId !== mainSessionId) continue
-      if (proposal.state === 'pending' || proposal.state === 'queued') await this.deps.store.putProposal({ ...proposal, state: 'dismissed' })
-    }
+  dismissProposals(mainSessionId: string, ids: readonly string[]): Promise<void> {
+    return this.opening(mainSessionId, async () => {
+      for (const id of ids) {
+        const proposal = this.deps.store.proposal(id)
+        if (proposal === undefined || proposal.mainSessionId !== mainSessionId) continue
+        if (proposal.state === 'pending' || proposal.state === 'queued') {
+          await this.deps.store.putProposal({ ...proposal, state: 'dismissed', settledAt: this.deps.now() })
+        }
+      }
+    })
   }
 
   /** Start queued proposals, oldest first, while there is room under `maxRunning`. */
   private drainQueue(mainSessionId: string): Promise<void> {
-    return this.opening(mainSessionId, async () => {
-      for (const proposal of this.deps.store.proposalsOf(mainSessionId)) {
-        if (proposal.state !== 'queued') continue
-        if (this.runningCount(mainSessionId) >= this.deps.config.maxRunning) return
-        try {
-          const thread = await this.openNow(mainSessionId, { title: proposal.title, task: proposal.task, initiation: 'proposal', worktree: proposal.worktree })
-          await this.deps.store.putProposal({ ...proposal, state: 'started', threadId: thread.id })
-        } catch (error) {
-          this.deps.warn(`dsh-threads: could not start proposal ${proposal.id}: ${String(error)}`)
-          await this.deps.store.putProposal({ ...proposal, state: 'dismissed' })
-        }
+    return this.opening(mainSessionId, () => this.drainQueueNow(mainSessionId))
+  }
+
+  private async drainQueueNow(mainSessionId: string): Promise<void> {
+    const linked = new Map(this.deps.store.threadsOf(mainSessionId).flatMap((thread) =>
+      thread.proposalId == null ? [] : [[thread.proposalId, thread]] as const))
+    for (const proposal of this.deps.store.proposalsOf(mainSessionId)) {
+      if (proposal.state !== 'queued') continue
+      const previous = linked.get(proposal.id)
+      if (previous !== undefined) {
+        if (previous.status === 'starting') continue
+        await this.deps.store.putProposal({ ...proposal,
+          state: previous.status === 'failed' ? 'dismissed' : 'started', threadId: previous.id, settledAt: this.deps.now() })
+        continue
       }
-    })
+      if (this.runningCount(mainSessionId) >= this.deps.config.maxRunning) return
+      let thread: ThreadRecord
+      try {
+        thread = await this.openNow(mainSessionId, { title: proposal.title, task: proposal.task, initiation: 'proposal', worktree: proposal.worktree }, proposal.id)
+      } catch (error) {
+        this.deps.warn(`dsh-threads: could not start proposal ${proposal.id}: ${String(error)}`)
+        await this.deps.store.putProposal({ ...proposal, state: 'dismissed', settledAt: this.deps.now() })
+        continue
+      }
+      await this.deps.store.putProposal({ ...proposal, state: 'started', threadId: thread.id, settledAt: this.deps.now() })
+    }
+  }
+
+  /** Bound writes to the single-file domain. Queued work and links to existing threads are kept. */
+  private async pruneProposalHistory(mainSessionId?: string): Promise<void> {
+    const { store, now, warn } = this.deps
+    const cutoff = Date.parse(now()) - PROPOSAL_HISTORY_MS
+    const linked = new Set(store.threads().flatMap((thread) => thread.proposalId ?? []))
+    const safeToRemove = (p: ProposalRecord) => p.state !== 'queued'
+      && !linked.has(p.id)
+      && (p.threadId === null || store.thread(p.threadId) === undefined)
+      && Date.parse(p.expiresAt) <= cutoff && (p.settledAt == null || Date.parse(p.settledAt) <= cutoff)
+    const proposals = mainSessionId === undefined ? store.proposals() : store.proposalsOf(mainSessionId)
+    for (const candidate of proposals.filter(safeToRemove).slice(0, PROPOSAL_PRUNE_BATCH)) {
+      try {
+        await this.opening(candidate.mainSessionId, async () => {
+          const current = store.proposal(candidate.id)
+          if (current !== undefined && safeToRemove(current)) await store.removeProposal(current.id)
+        })
+      } catch (error) {
+        warn(`dsh-threads: could not prune proposal ${candidate.id}: ${String(error)}`)
+        return
+      }
+    }
   }
 
   /** "标记已解决 / 重新打开" from the thread pane. A resolved thread's composer is locked in the UI. */
@@ -640,9 +695,10 @@ export class ThreadManager {
     const seq = store.thread(threadId)?.round === null ? (await host.resolve(threadId))?.seq : undefined
     const thread = store.thread(threadId)
     if (thread === undefined) throw new ThreadError(msg().reportFromThreadsOnly)
+    if (thread.stopped && thread.round === null) throw new ThreadError(msg().reportAfterStop)
     const report = normalizeReport(input, config.summaryMaxChars, now())
     // A deleted project's thread is an ordinary conversation: there is nobody to deliver to.
-    const late = thread.round === null && thread.status !== 'failed' && thread.status !== 'starting' && !thread.stopped && this.isDispatcher(thread.mainSessionId)
+    const late = thread.round === null && thread.status !== 'failed' && thread.status !== 'starting' && this.isDispatcher(thread.mainSessionId)
     await store.putThread(late
       ? {
           ...thread,

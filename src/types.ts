@@ -49,6 +49,8 @@ export interface ThreadRecord {
   title: string
   task: string
   initiation: Initiation
+  /** Links a queued proposal to an already-created thread across retries. */
+  proposalId?: string | null
   status: ThreadStatus
   /** Marked resolved by the user; a new message to the thread reopens it. */
   resolved: boolean
@@ -122,6 +124,8 @@ export interface ProposalRecord {
   threadId: string | null
   createdAt: string
   expiresAt: string
+  /** Terminal state timestamp. Legacy records use their expiration for retention. */
+  settledAt?: string | null
 }
 
 /**

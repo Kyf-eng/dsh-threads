@@ -17,9 +17,11 @@ export interface ThreadStore {
   putProject(record: ProjectRecord): Promise<void>
   removeProject(id: string): Promise<void>
   proposal(id: string): ProposalRecord | undefined
+  proposals(): ProposalRecord[]
   /** A main conversation's proposals, oldest first. */
   proposalsOf(mainSessionId: string): ProposalRecord[]
   putProposal(record: ProposalRecord): Promise<void>
+  removeProposal(id: string): Promise<void>
 }
 
 export function byCreated(a: { createdAt: string }, b: { createdAt: string }): number {
@@ -52,8 +54,10 @@ export function memoryStore(): ThreadStore {
   const proposals = new Map<string, ProposalRecord>()
   return {
     proposal: (id) => proposals.get(id),
+    proposals: () => [...proposals.values()],
     proposalsOf: (mainSessionId) => [...proposals.values()].filter((p) => p.mainSessionId === mainSessionId).sort(byCreated),
     putProposal: async (record) => { proposals.set(record.id, record) },
+    removeProposal: async (id) => { proposals.delete(id) },
     thread: (id) => threads.get(id),
     threads: () => [...threads.values()],
     threadsOf: (mainSessionId) => [...threads.values()].filter((t) => t.mainSessionId === mainSessionId).sort(byNumber),

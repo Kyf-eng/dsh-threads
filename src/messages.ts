@@ -164,7 +164,7 @@ const en: Messages = {
   noticeReminder: 'report reminder',
   noNestedThreads: 'A thread cannot open threads; put what you need in the decisions of thread_report and let the main conversation decide.',
   emptyTask: 'task is empty: write a complete brief.',
-  runningLimit: (running, max) => `${running} threads are already running (limit ${max}). Open this one after a thread reports, or do the work in the main conversation.`,
+  runningLimit: (running, max) => `${running} ${running === 1 ? 'thread is' : 'threads are'} already running (limit ${max}). Open this one after a thread reports, or do the work in the main conversation.`,
   noPreset: (reason) => `Thread not opened: it could not keep the main conversation's permission mode (${reason}).`,
   noWorktree: (reason) => `Could not give the thread a worktree: ${reason}`,
   emptyMessage: 'message is empty.',
@@ -221,7 +221,7 @@ const en: Messages = {
   noteFallback: (text) => `(The thread did not call thread_report; this is its last reply) ${text}`,
   noteNothing: '(The thread ended without a report or a reply; the user can open the thread to look.)',
   noteDetails: (n) => `Details: thread_status { n: ${n} }, or have the user open the thread in the sidebar.`,
-  reportsSummary: (count) => `${count} thread reports`,
+  reportsSummary: (count) => `${count} thread ${count === 1 ? 'report' : 'reports'}`,
 
   notARepository: (folder) => `The project folder ${folder} is not a git repository, so it cannot have a worktree. Open the thread without a worktree, or ask the user to initialize the repository first.`,
   gitMissing: 'git was not found: there is no git command on DeepSeek Harness\'s PATH, so the thread cannot have a worktree. Ask the user to install Git (Git for Windows on Windows), then quit DeepSeek Harness completely and reopen it; or open the thread without a worktree.',

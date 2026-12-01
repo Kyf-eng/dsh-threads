@@ -237,8 +237,10 @@ const threadCommandDefinition = {
 	},
 	start: (_context, match) => {
 		if (match.event.type !== "command/run") throw new Error("dsh-threads-command start requires command/run");
+		const args = String(match.event.data.args ?? "").trim();
 		return {
-			opens: opensThread(match.event.data.args),
+			opens: opensThread(args),
+			changesDirectory: args === "cleanup confirm" || args === "restore confirm",
 			n: null,
 			doneSeq: null
 		};
@@ -246,7 +248,12 @@ const threadCommandDefinition = {
 	update: (context, match) => {
 		const state = context.state;
 		const { event } = match;
-		if (state === void 0 || !state.opens || event.type !== "command/done" || event.data.kind !== "success") return state;
+		if (state === void 0 || event.type !== "command/done" || event.data.kind !== "success") return state;
+		if (state.changesDirectory) return {
+			...state,
+			doneSeq: event.seq
+		};
+		if (!state.opens) return state;
 		const n = openedNumber(event.data.text);
 		return n === null ? state : {
 			...state,
@@ -256,7 +263,7 @@ const threadCommandDefinition = {
 	},
 	buildViewNode: (context) => {
 		const state = context.state;
-		if (state === void 0 || state.n === null || state.doneSeq === null) return null;
+		if (state === void 0 || state.doneSeq === null) return null;
 		const data = { n: state.n };
 		return {
 			key: context.key,
@@ -513,6 +520,12 @@ function parseThreadAddress(value) {
 }
 const THREAD_ADDRESS_PATTERN = `${THREAD_ADDRESS}**`;
 // src/client/kinds.ts
+function waitingThreads(main, asking) {
+	if (main === void 0) return 0;
+	const ids = new Set(main.waitingThreadIds);
+	for (const id of main.threadIds) if (asking.has(id)) ids.add(id);
+	return ids.size + (main.waitingThreadIds === void 0 ? main.waiting : 0);
+}
 const SIDEBAR_STYLE_ID = "@kyf-eng/dsh-threads/sidebar";
 let kinds = {
 	threads: /* @__PURE__ */ new Set(),
@@ -672,6 +685,10 @@ function message(target, t, asking) {
 	};
 }
 const inBackground = () => typeof document === "undefined" || document.visibilityState !== "visible" || !document.hasFocus();
+/** Called in the user's notification menu gesture, before any asynchronous save. */
+function requestNotificationPermission(level) {
+	if (level !== "none" && typeof Notification !== "undefined" && Notification.permission === "default") Notification.requestPermission().catch(() => {});
+}
 function startNotifications(deps) {
 	const { status } = deps;
 	if (status === void 0 || typeof Notification === "undefined") return () => {};
@@ -687,11 +704,9 @@ function startNotifications(deps) {
 		const ids = [.../* @__PURE__ */ new Set([...finished, ...asks.keys()])];
 		finished = /* @__PURE__ */ new Set();
 		started = /* @__PURE__ */ new Map();
-		if (ids.length === 0 || !inBackground()) return;
+		if (ids.length === 0 || Notification.permission !== "granted" || !inBackground()) return;
 		const wanted = (await callHost("notifications.describe", { ids }).catch(() => [])).filter((target) => wantsNotification(target.level, target.kind, target.waiting || asks.has(target.sessionId)));
-		if (disposed || wanted.length === 0) return;
-		if (Notification.permission === "default") await Notification.requestPermission().catch(() => "denied");
-		if (Notification.permission !== "granted") return;
+		if (disposed || Notification.permission !== "granted" || !inBackground()) return;
 		for (const target of wanted) {
 			const { title, body } = message(target, deps.t, asks.get(target.sessionId));
 			const shown = new Notification(title, {
@@ -815,6 +830,389 @@ function ThreadGlyph({ state, label }) {
 			}) })
 		});
 	}
+}
+// src/client/locale.ts
+/** Locale namespace for every string this plugin shows. */
+const NS = "dshThreads";
+const zh = {
+	"panel": "项目",
+	"page.title": "项目",
+	"page.new": "新建项目",
+	"page.newFrom": "用已有工作区新建",
+	"page.search": "搜索项目…",
+	"page.sortBy": "排序方式",
+	"page.sort.activity": "最近活动",
+	"page.sort.created": "创建时间",
+	"page.sort.title": "名称",
+	"page.empty": "还没有项目。一个项目 = 一个文件夹 + 一个主对话，主对话可以把任务派给讨论串。点\"新建项目\"，或者在左侧会话的\"…\"菜单里选\"设为项目\"。",
+	"page.noMatch": "没有匹配的项目。",
+	"page.loadFailed": "读取项目失败：{error}",
+	"page.retry": "重试",
+	"page.archived": "已归档 · {count}",
+	"card.threads": "{count} 个讨论串",
+	"card.threads.one": "{count} 个讨论串",
+	"card.running": "{count} 个运行中",
+	"menu.more": "更多操作",
+	"menu.pin": "置顶",
+	"menu.unpin": "取消置顶",
+	"menu.notify": "通知",
+	"menu.settings": "设置",
+	"menu.archive": "归档",
+	"menu.unarchive": "取消归档",
+	"menu.delete": "删除",
+	"notify.all": "所有新消息",
+	"notify.all.hint": "包含每个讨论串的回报",
+	"notify.all.short": "全部",
+	"notify.attention": "主对话与需要你处理的",
+	"notify.attention.hint": "主对话的回复，以及等你决定的讨论串",
+	"notify.attention.short": "主对话",
+	"notify.waiting": "仅需要你处理的",
+	"notify.waiting.hint": "只在讨论串等你决定时",
+	"notify.waiting.short": "需处理",
+	"notify.none": "无",
+	"notify.none.hint": "不发通知",
+	"notify.none.short": "关",
+	"delete.title": "删除项目「{title}」？",
+	"delete.description": "只删除项目记录。主对话和讨论串会保留为普通会话。",
+	"delete.confirm": "删除",
+	"common.cancel": "取消",
+	"common.close": "关闭",
+	"directory.unavailable": "此讨论串的 worktree 已不可用",
+	"directory.switch": "切回项目目录",
+	"directory.hint": "确认后可在下方目录继续。请重新发送此前未执行的消息。",
+	"git.title": "项目 Git 仓库",
+	"git.hint": "初始化后，这个项目就可以用 Git 管理改动。",
+	"git.initialize": "初始化 Git 仓库",
+	"git.later": "暂不初始化",
+	"git.ready": "这个目录已由 Git 管理。",
+	"git.firstCommit": "Git 仓库已就绪。创建 worktree 前需要先提交一次。",
+	"new.title": "新建项目",
+	"new.name": "名称",
+	"new.namePlaceholder": "例如：Vetoarc",
+	"new.folder": "文件夹",
+	"new.recent": "最近的文件夹",
+	"new.chooseFolder": "选择文件夹…",
+	"new.change": "更改",
+	"new.pathPlaceholder": "/Users/me/code/app",
+	"new.pathHint": "写文件夹的完整路径；还不是工作区的话会自动添加。",
+	"browse.path": "文件夹路径",
+	"browse.home": "主目录",
+	"browse.loading": "正在读取文件夹…",
+	"browse.error": "无法读取文件夹：{error}",
+	"browse.empty": "没有子文件夹。",
+	"browse.truncated": "这里只显示部分文件夹。也可以直接输入路径。",
+	"browse.type": "手输路径",
+	"browse.select": "选择此文件夹",
+	"new.create": "新建项目",
+	"new.failed": "创建失败：{error}",
+	"new.pickFailed": "没能打开文件夹选择器：{error}",
+	"settings.title": "项目设置",
+	"settings.general": "通用",
+	"settings.memory": "记忆",
+	"settings.nameIcon": "名称和图标",
+	"settings.chooseIcon": "选择图标",
+	"settings.goal": "目标",
+	"settings.goalHint": "你希望协调者努力实现的结果。只加进主对话的系统提示。",
+	"settings.goalPlaceholder": "例如：把整个 API 的 p95 延迟降到 200 毫秒以内",
+	"settings.folder": "文件夹",
+	"settings.folderHint": "主对话和讨论串都在这个文件夹里工作。",
+	"settings.instructions": "项目说明",
+	"settings.instructionsHint": "会加进主对话和所有讨论串的系统提示，例如代码规范、回复语言、要避开的目录。",
+	"settings.instructionsPlaceholder": "例如：用中文回复；不要改 vendor/ 下的文件；提交信息用 Conventional Commits。",
+	"settings.saveFailed": "保存失败：{error}",
+	"settings.closeAgain": "再关一次会放弃还没保存的修改。",
+	"settings.usage": "使用情况",
+	"settings.models": "模型",
+	"settings.mainModel": "协调器模型",
+	"settings.mainModelHint": "主对话用的模型，负责管理和开讨论串。",
+	"settings.mainEffort": "协调器思考强度",
+	"settings.mainEffortHint": "主对话管理和开讨论串时的思考强度。",
+	"settings.threadModel": "讨论串模型",
+	"settings.threadModelHint": "新讨论串默认用的模型。",
+	"settings.threadEffort": "讨论串思考强度",
+	"settings.threadEffortHint": "新讨论串默认的思考强度。",
+	"settings.default": "默认（{name}）",
+	"settings.loadingModels": "读取模型…",
+	"usage.hint": "主对话和每个讨论串用掉的 token，来自 DSH 的用量统计（不含费用）。输入包括缓存读写。",
+	"usage.loading": "正在统计…",
+	"usage.session": "会话",
+	"usage.input": "输入",
+	"usage.output": "输出",
+	"usage.main": "主对话",
+	"notifyMsg.main": "主对话回复了：{text}",
+	"notifyMsg.waiting": "等你决定：{text}",
+	"notifyMsg.finished": "{status}：{text}",
+	"menu.makeProject": "设为项目",
+	"time.justNow": "刚刚",
+	"time.minutes": "{count} 分钟前",
+	"time.hours": "{count} 小时前",
+	"time.days": "{count} 天前",
+	"tab.title": "讨论串",
+	"tab.description": "主对话开出的讨论串",
+	"tab.thread": "讨论串",
+	"pane.resolve": "标记已解决",
+	"pane.reopen": "重新打开",
+	"pane.openMain": "在主区域打开",
+	"pane.stop": "停止",
+	"pane.archive": "归档",
+	"pane.unarchive": "取消归档",
+	"pane.archived": "已归档",
+	"list.title": "讨论串",
+	"list.search": "搜索讨论串",
+	"list.noMatch": "没有匹配的讨论串。",
+	"list.waiting": "等待您处理",
+	"list.waitingEmpty": "决策、审阅和权限请求。",
+	"list.running": "运行中",
+	"list.idle": "空闲",
+	"list.resolvedSection": "已解决",
+	"list.resolvedEmpty": "已完成的讨论串。",
+	"list.archivedSection": "已归档",
+	"list.files": "改动了 {count} 个文件",
+	"list.files.one": "改动了 {count} 个文件",
+	"ask.approval": "等你批准一项操作",
+	"ask.question": "等你回答一个问题",
+	"ask.planReview": "等你确认计划",
+	"list.notProject": "当前对话不是项目，没有讨论串。可以在左侧会话的\"…\"菜单里选\"设为项目\"。",
+	"list.resolved": "已解决",
+	"header.threads": "讨论串 · {count}",
+	"header.running": "{count} 个运行中",
+	"header.waiting": "{count} 个等你回复",
+	"header.backToMain": "回到主对话",
+	"resolved.notice": "此讨论串已解决。",
+	"resolved.hint": "请重新打开以发送更多消息。",
+	"resolved.reopen": "重新打开",
+	"card.open": "查看讨论串",
+	"card.replies": "{count} 条回复",
+	"card.replies.one": "{count} 条回复",
+	"card.decision": "等你决定：",
+	"notice.report": "讨论串回报 · {count}",
+	"notice.report.one": "讨论串回报 · {count}",
+	"notice.brief": "来自主对话的任务",
+	"notice.reply": "主对话追加的指令",
+	"notice.reminder": "提醒回报",
+	"status.done": "已完成",
+	"status.blocked": "受阻",
+	"status.needsDecision": "待你决定",
+	"status.failed": "失败",
+	"status.noReport": "没有回报",
+	"status.running": "运行中",
+	"status.stopped": "已停止",
+	"proposals.title": "建议的讨论串",
+	"proposals.start": "开始 {count} 个讨论串",
+	"proposals.start.one": "开始 {count} 个讨论串",
+	"proposals.dismiss": "都不要",
+	"proposals.queued": "排队中 · 有讨论串结束后自动开始",
+	"proposals.startOne": "开始这个讨论串",
+	"proposals.dismissOne": "不要这个",
+	"proposals.worktree": "独立 worktree",
+	"badge.waiting": "{count} 个讨论串在等你回复",
+	"badge.waiting.one": "{count} 个讨论串在等你回复",
+	"badge.running": "{count} 个讨论串运行中",
+	"badge.running.one": "{count} 个讨论串运行中",
+	"side.title": "项目",
+	"side.more": "展开其余 {count} 个",
+	"side.less": "收起",
+	"side.empty": "新建一个项目",
+	"side.mainRunning": "主对话运行中",
+	"side.mainApproval": "主对话在等你审批",
+	"side.mainQuestion": "主对话在等你回答",
+	"side.mainPlanReview": "主对话在等你审阅计划"
+};
+const en = {
+	"panel": "Projects",
+	"page.title": "Projects",
+	"page.new": "New project",
+	"page.newFrom": "New from a workspace",
+	"page.search": "Search projects…",
+	"page.sortBy": "Sort by",
+	"page.sort.activity": "Recent activity",
+	"page.sort.created": "Date created",
+	"page.sort.title": "Name",
+	"page.empty": "No projects yet. A project is one folder and one main conversation that can hand tasks to threads. Choose \"New project\", or \"Make project\" in a conversation's \"…\" menu.",
+	"page.noMatch": "No matching projects.",
+	"page.loadFailed": "Could not load projects: {error}",
+	"page.retry": "Retry",
+	"page.archived": "Archived · {count}",
+	"card.threads": "{count} threads",
+	"card.threads.one": "{count} thread",
+	"card.running": "{count} running",
+	"menu.more": "More actions",
+	"menu.pin": "Pin",
+	"menu.unpin": "Unpin",
+	"menu.notify": "Notifications",
+	"menu.settings": "Settings",
+	"menu.archive": "Archive",
+	"menu.unarchive": "Unarchive",
+	"menu.delete": "Delete",
+	"notify.all": "All new messages",
+	"notify.all.hint": "Including every thread's report",
+	"notify.all.short": "All",
+	"notify.attention": "Main conversation and what needs you",
+	"notify.attention.hint": "Main conversation replies and threads waiting for you",
+	"notify.attention.short": "Main",
+	"notify.waiting": "Only what needs you",
+	"notify.waiting.hint": "Only when a thread waits for your decision",
+	"notify.waiting.short": "Needs you",
+	"notify.none": "None",
+	"notify.none.hint": "No notifications",
+	"notify.none.short": "Off",
+	"delete.title": "Delete project \"{title}\"?",
+	"delete.description": "Only the project record is deleted. Its main conversation and threads stay as ordinary conversations.",
+	"delete.confirm": "Delete",
+	"common.cancel": "Cancel",
+	"common.close": "Close",
+	"directory.unavailable": "This thread’s worktree is unavailable",
+	"directory.switch": "Switch to project folder",
+	"directory.hint": "Confirm to continue working in the folder below, then resend any message that did not run.",
+	"git.title": "Project Git repository",
+	"git.hint": "Initialize a repository to track changes in this project.",
+	"git.initialize": "Initialize Git repository",
+	"git.later": "Not now",
+	"git.ready": "Git already manages this folder.",
+	"git.firstCommit": "The Git repository is ready. Make your first commit before creating a worktree.",
+	"new.title": "New project",
+	"new.name": "Name",
+	"new.namePlaceholder": "e.g. Vetoarc",
+	"new.folder": "Folder",
+	"new.recent": "Recent folders",
+	"new.chooseFolder": "Choose a folder…",
+	"new.change": "Change",
+	"new.pathPlaceholder": "/Users/me/code/app",
+	"new.pathHint": "The folder's full path; it is added as a workspace if it is not one yet.",
+	"browse.path": "Folder path",
+	"browse.home": "Home",
+	"browse.loading": "Loading folders…",
+	"browse.error": "Could not read the folder: {error}",
+	"browse.empty": "No subfolders.",
+	"browse.truncated": "Only some folders are shown. You can also enter the path.",
+	"browse.type": "Enter a path",
+	"browse.select": "Select this folder",
+	"new.create": "Create project",
+	"new.failed": "Could not create the project: {error}",
+	"new.pickFailed": "Could not open the folder picker: {error}",
+	"settings.title": "Project settings",
+	"settings.general": "General",
+	"settings.memory": "Memory",
+	"settings.nameIcon": "Name and icon",
+	"settings.chooseIcon": "Choose an icon",
+	"settings.goal": "Goal",
+	"settings.goalHint": "The outcome you want the coordinator to work towards. Only the main conversation sees it.",
+	"settings.goalPlaceholder": "e.g. Bring the whole API's p95 latency under 200 ms",
+	"settings.folder": "Folder",
+	"settings.folderHint": "The main conversation and its threads work in this folder.",
+	"settings.instructions": "Project instructions",
+	"settings.instructionsHint": "Added to the system prompt of the main conversation and every thread: code style, reply language, folders to leave alone.",
+	"settings.instructionsPlaceholder": "e.g. Reply in English; do not touch vendor/; use Conventional Commits.",
+	"settings.saveFailed": "Could not save: {error}",
+	"settings.closeAgain": "Close again to leave without saving.",
+	"settings.usage": "Usage",
+	"settings.models": "Models",
+	"settings.mainModel": "Coordinator model",
+	"settings.mainModelHint": "The model of the main conversation, which manages and opens threads.",
+	"settings.mainEffort": "Coordinator thinking",
+	"settings.mainEffortHint": "How hard the main conversation thinks while managing threads.",
+	"settings.threadModel": "Thread model",
+	"settings.threadModelHint": "The default model of new threads.",
+	"settings.threadEffort": "Thread thinking",
+	"settings.threadEffortHint": "The default thinking strength of new threads.",
+	"settings.default": "Default ({name})",
+	"settings.loadingModels": "Loading models…",
+	"usage.hint": "Tokens used by the main conversation and each thread, from DSH's usage counters (no cost). Input includes cache reads and writes.",
+	"usage.loading": "Counting…",
+	"usage.session": "Conversation",
+	"usage.input": "Input",
+	"usage.output": "Output",
+	"usage.main": "Main conversation",
+	"notifyMsg.main": "Main conversation replied: {text}",
+	"notifyMsg.waiting": "Waiting for you: {text}",
+	"notifyMsg.finished": "{status}: {text}",
+	"menu.makeProject": "Make project",
+	"time.justNow": "just now",
+	"time.minutes": "{count} min ago",
+	"time.hours": "{count} h ago",
+	"time.days": "{count} d ago",
+	"tab.title": "Threads",
+	"tab.description": "Threads opened by the main conversation",
+	"tab.thread": "Thread",
+	"pane.resolve": "Mark resolved",
+	"pane.reopen": "Reopen",
+	"pane.openMain": "Open in main view",
+	"pane.stop": "Stop",
+	"pane.archive": "Archive",
+	"pane.unarchive": "Unarchive",
+	"pane.archived": "Archived",
+	"list.title": "Threads",
+	"list.search": "Search threads",
+	"list.noMatch": "No matching threads.",
+	"list.waiting": "Waiting for you",
+	"list.waitingEmpty": "Decisions, reviews and permission requests.",
+	"list.running": "Running",
+	"list.idle": "Idle",
+	"list.resolvedSection": "Resolved",
+	"list.resolvedEmpty": "Finished threads.",
+	"list.archivedSection": "Archived",
+	"list.files": "{count} files changed",
+	"list.files.one": "{count} file changed",
+	"ask.approval": "Waiting for your approval",
+	"ask.question": "Waiting for your answer",
+	"ask.planReview": "Waiting for you to review a plan",
+	"list.notProject": "This conversation is not a project, so it has no threads. Choose \"Make project\" in its \"…\" menu.",
+	"list.resolved": "resolved",
+	"header.threads": "Threads · {count}",
+	"header.running": "{count} running",
+	"header.waiting": "{count} waiting for you",
+	"header.backToMain": "Back to main conversation",
+	"resolved.notice": "This thread is resolved. ",
+	"resolved.hint": "Reopen it to send more messages.",
+	"resolved.reopen": "Reopen",
+	"card.open": "Open thread",
+	"card.replies": "{count} replies",
+	"card.replies.one": "{count} reply",
+	"card.decision": "Waiting for you: ",
+	"notice.report": "Thread reports · {count}",
+	"notice.report.one": "Thread report · {count}",
+	"notice.brief": "Task from the main conversation",
+	"notice.reply": "Follow-up from the main conversation",
+	"notice.reminder": "Report reminder",
+	"status.done": "done",
+	"status.blocked": "blocked",
+	"status.needsDecision": "needs your decision",
+	"status.failed": "failed",
+	"status.noReport": "no report",
+	"status.running": "running",
+	"status.stopped": "stopped",
+	"proposals.title": "Suggested threads",
+	"proposals.start": "Start {count} threads",
+	"proposals.start.one": "Start {count} thread",
+	"proposals.dismiss": "Dismiss all",
+	"proposals.queued": "Queued · starts when a running thread finishes",
+	"proposals.startOne": "Start this thread",
+	"proposals.dismissOne": "Dismiss",
+	"proposals.worktree": "Own worktree",
+	"badge.waiting": "{count} threads waiting for you",
+	"badge.waiting.one": "{count} thread waiting for you",
+	"badge.running": "{count} threads running",
+	"badge.running.one": "{count} thread running",
+	"side.title": "Projects",
+	"side.more": "Show {count} more",
+	"side.less": "Show less",
+	"side.empty": "Create a project",
+	"side.mainRunning": "Main conversation running",
+	"side.mainApproval": "Main conversation waiting for approval",
+	"side.mainQuestion": "Main conversation waiting for an answer",
+	"side.mainPlanReview": "Main conversation waiting for plan review"
+};
+function counted(t, key, count) {
+	return t(count === 1 ? `${key}.one` : key, { count });
+}
+/** Relative time like "3 天前", from an ISO timestamp. */
+function relativeTime(t, iso, now = Date.now()) {
+	const minutes = Math.floor((now - Date.parse(iso)) / 6e4);
+	if (!Number.isFinite(minutes) || minutes < 1) return t("time.justNow");
+	if (minutes < 60) return t("time.minutes", { count: minutes });
+	const hours = Math.floor(minutes / 60);
+	if (hours < 24) return t("time.hours", { count: hours });
+	return t("time.days", { count: Math.floor(hours / 24) });
 }
 // src/client/ui.tsx
 function Svg({ children, size = 14, ...rest }) {
@@ -1159,7 +1557,7 @@ function ProposalsDock({ sessionId, useSessionStatus, t }) {
 					onClick: () => {
 						act("proposals.start", pending.map((p) => p.id));
 					},
-					children: t("proposals.start", { count: pending.length })
+					children: counted(t, "proposals.start", pending.length)
 				})]
 			})
 		]
@@ -1400,7 +1798,7 @@ function ReportCard({ cards, sessionId, useSessionStatus, t, openThread }) {
 		className: "dsht-card",
 		children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)(CardHead, {
 			icon: /* @__PURE__ */ (0, react_jsx_runtime.jsx)(ThreadsIcon, { size: 14 }),
-			children: t("notice.report", { count: cards.length })
+			children: counted(t, "notice.report", cards.length)
 		}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
 			className: "dsht-items",
 			children: waitingFirst(cards).map((card) => {
@@ -1457,7 +1855,7 @@ function TurnThreadsCard({ turn, sessionId, useSessionStatus, t, openThread }) {
 		className: "dsht-card dsht-replies",
 		children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)(CardHead, {
 			icon: /* @__PURE__ */ (0, react_jsx_runtime.jsx)(RepliesIcon, {}),
-			children: t("card.replies", { count: opened.length })
+			children: counted(t, "card.replies", opened.length)
 		}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
 			className: "dsht-items",
 			children: opened.map((card) => /* @__PURE__ */ (0, react_jsx_runtime.jsx)(OpenedItem, {
@@ -1472,13 +1870,27 @@ function TurnThreadsCard({ turn, sessionId, useSessionStatus, t, openThread }) {
 }
 /** conversation.chat.node renderer for COMMAND_NODE: the thread a `/thread <task>` command opened. */
 function CommandThreadCard({ node, sessionId, useSessionStatus, t, openThread }) {
+	if (node.data.n === null) return /* @__PURE__ */ (0, react_jsx_runtime.jsx)(RefreshThreadViews, {});
+	return /* @__PURE__ */ (0, react_jsx_runtime.jsx)(OpenedCommandCard, {
+		n: node.data.n,
+		sessionId,
+		useSessionStatus,
+		t,
+		openThread
+	});
+}
+function RefreshThreadViews() {
+	(0, react.useEffect)(() => threadsRevision.bump(), []);
+	return null;
+}
+function OpenedCommandCard({ n, sessionId, useSessionStatus, t, openThread }) {
 	const revision = useThreadsRevision();
 	const live = useLive(useSessionStatus);
 	const thread = useHostValue("threads.list", { mainSessionId: sessionId }, [
 		sessionId,
 		live.key,
 		revision
-	])?.find((candidate) => candidate.n === node.data.n);
+	])?.find((candidate) => candidate.n === n);
 	if (thread === void 0) return null;
 	const card = {
 		threadId: thread.id,
@@ -1498,352 +1910,6 @@ function CommandThreadCard({ node, sessionId, useSessionStatus, t, openThread })
 			})
 		})
 	});
-}
-// src/client/locale.ts
-/** Locale namespace for every string this plugin shows. */
-const NS = "dshThreads";
-const zh = {
-	"panel": "项目",
-	"page.title": "项目",
-	"page.new": "新建项目",
-	"page.newFrom": "用已有工作区新建",
-	"page.search": "搜索项目…",
-	"page.sortBy": "排序方式",
-	"page.sort.activity": "最近活动",
-	"page.sort.created": "创建时间",
-	"page.sort.title": "名称",
-	"page.empty": "还没有项目。一个项目 = 一个文件夹 + 一个主对话，主对话可以把任务派给讨论串。点\"新建项目\"，或者在左侧会话的\"…\"菜单里选\"设为项目\"。",
-	"page.noMatch": "没有匹配的项目。",
-	"page.loadFailed": "读取项目失败：{error}",
-	"page.retry": "重试",
-	"page.archived": "已归档 · {count}",
-	"card.threads": "{count} 个讨论串",
-	"card.running": "{count} 个运行中",
-	"menu.more": "更多操作",
-	"menu.pin": "置顶",
-	"menu.unpin": "取消置顶",
-	"menu.notify": "通知",
-	"menu.settings": "设置",
-	"menu.archive": "归档",
-	"menu.unarchive": "取消归档",
-	"menu.delete": "删除",
-	"notify.all": "所有新消息",
-	"notify.all.hint": "包含每个讨论串的回报",
-	"notify.all.short": "全部",
-	"notify.attention": "主对话与需要你处理的",
-	"notify.attention.hint": "主对话的回复，以及等你决定的讨论串",
-	"notify.attention.short": "主对话",
-	"notify.waiting": "仅需要你处理的",
-	"notify.waiting.hint": "只在讨论串等你决定时",
-	"notify.waiting.short": "需处理",
-	"notify.none": "无",
-	"notify.none.hint": "不发通知",
-	"notify.none.short": "关",
-	"delete.title": "删除项目「{title}」？",
-	"delete.description": "只删除项目记录。主对话和讨论串会保留为普通会话。",
-	"delete.confirm": "删除",
-	"common.cancel": "取消",
-	"common.close": "关闭",
-	"directory.unavailable": "此讨论串的 worktree 已不可用",
-	"directory.switch": "切回项目目录",
-	"directory.hint": "确认后可在下方目录继续。请重新发送此前未执行的消息。",
-	"git.title": "项目 Git 仓库",
-	"git.hint": "初始化后，这个项目就可以用 Git 管理改动。",
-	"git.initialize": "初始化 Git 仓库",
-	"git.later": "暂不初始化",
-	"git.ready": "这个目录已由 Git 管理。",
-	"git.firstCommit": "Git 仓库已就绪。创建 worktree 前需要先提交一次。",
-	"new.title": "新建项目",
-	"new.name": "名称",
-	"new.namePlaceholder": "例如：Vetoarc",
-	"new.folder": "文件夹",
-	"new.recent": "最近的文件夹",
-	"new.chooseFolder": "选择文件夹…",
-	"new.change": "更改",
-	"new.pathPlaceholder": "/Users/me/code/app",
-	"new.pathHint": "写文件夹的完整路径；还不是工作区的话会自动添加。",
-	"new.pathOnly": "这里打不开文件夹选择器：直接写完整路径，或从「最近的文件夹」里选。",
-	"new.create": "新建项目",
-	"new.failed": "创建失败：{error}",
-	"new.pickFailed": "没能打开文件夹选择器：{error}",
-	"settings.title": "项目设置",
-	"settings.general": "通用",
-	"settings.memory": "记忆",
-	"settings.nameIcon": "名称和图标",
-	"settings.chooseIcon": "选择图标",
-	"settings.goal": "目标",
-	"settings.goalHint": "你希望协调者努力实现的结果。只加进主对话的系统提示。",
-	"settings.goalPlaceholder": "例如：把整个 API 的 p95 延迟降到 200 毫秒以内",
-	"settings.folder": "文件夹",
-	"settings.folderHint": "主对话和讨论串都在这个文件夹里工作。",
-	"settings.instructions": "项目说明",
-	"settings.instructionsHint": "会加进主对话和所有讨论串的系统提示，例如代码规范、回复语言、要避开的目录。",
-	"settings.instructionsPlaceholder": "例如：用中文回复；不要改 vendor/ 下的文件；提交信息用 Conventional Commits。",
-	"settings.saveFailed": "保存失败：{error}",
-	"settings.closeAgain": "再关一次会放弃还没保存的修改。",
-	"settings.usage": "使用情况",
-	"settings.models": "模型",
-	"settings.mainModel": "协调器模型",
-	"settings.mainModelHint": "主对话用的模型，负责管理和开讨论串。",
-	"settings.mainEffort": "协调器思考强度",
-	"settings.mainEffortHint": "主对话管理和开讨论串时的思考强度。",
-	"settings.threadModel": "讨论串模型",
-	"settings.threadModelHint": "新讨论串默认用的模型。",
-	"settings.threadEffort": "讨论串思考强度",
-	"settings.threadEffortHint": "新讨论串默认的思考强度。",
-	"settings.default": "默认（{name}）",
-	"settings.loadingModels": "读取模型…",
-	"usage.hint": "主对话和每个讨论串用掉的 token，来自 DSH 的用量统计（不含费用）。输入包括缓存读写。",
-	"usage.loading": "正在统计…",
-	"usage.session": "会话",
-	"usage.input": "输入",
-	"usage.output": "输出",
-	"usage.main": "主对话",
-	"notifyMsg.main": "主对话回复了：{text}",
-	"notifyMsg.waiting": "等你决定：{text}",
-	"notifyMsg.finished": "{status}：{text}",
-	"menu.makeProject": "设为项目",
-	"time.justNow": "刚刚",
-	"time.minutes": "{count} 分钟前",
-	"time.hours": "{count} 小时前",
-	"time.days": "{count} 天前",
-	"tab.title": "讨论串",
-	"tab.description": "主对话开出的讨论串",
-	"tab.thread": "讨论串",
-	"pane.resolve": "标记已解决",
-	"pane.reopen": "重新打开",
-	"pane.openMain": "在主区域打开",
-	"pane.stop": "停止",
-	"pane.archive": "归档",
-	"pane.unarchive": "取消归档",
-	"pane.archived": "已归档",
-	"list.title": "讨论串",
-	"list.search": "搜索讨论串",
-	"list.noMatch": "没有匹配的讨论串。",
-	"list.waiting": "等待您处理",
-	"list.waitingEmpty": "决策、审阅和权限请求。",
-	"list.running": "运行中",
-	"list.idle": "空闲",
-	"list.resolvedSection": "已解决",
-	"list.resolvedEmpty": "已完成的讨论串。",
-	"list.archivedSection": "已归档",
-	"list.files": "改动了 {count} 个文件",
-	"ask.approval": "等你批准一项操作",
-	"ask.question": "等你回答一个问题",
-	"ask.planReview": "等你确认计划",
-	"list.notProject": "当前对话不是项目，没有讨论串。可以在左侧会话的\"…\"菜单里选\"设为项目\"。",
-	"list.resolved": "已解决",
-	"header.threads": "讨论串 · {count}",
-	"header.running": "{count} 个运行中",
-	"header.waiting": "{count} 个等你回复",
-	"header.backToMain": "回到主对话",
-	"resolved.notice": "此讨论串已解决。",
-	"resolved.hint": "请重新打开以发送更多消息。",
-	"resolved.reopen": "重新打开",
-	"card.open": "查看讨论串",
-	"card.replies": "{count} 条回复",
-	"card.decision": "等你决定：",
-	"notice.report": "讨论串回报 · {count}",
-	"notice.brief": "来自主对话的任务",
-	"notice.reply": "主对话追加的指令",
-	"notice.reminder": "提醒回报",
-	"status.done": "已完成",
-	"status.blocked": "受阻",
-	"status.needsDecision": "待你决定",
-	"status.failed": "失败",
-	"status.noReport": "没有回报",
-	"status.running": "运行中",
-	"status.stopped": "已停止",
-	"proposals.title": "建议的讨论串",
-	"proposals.start": "开始 {count} 个讨论串",
-	"proposals.dismiss": "都不要",
-	"proposals.queued": "排队中 · 有讨论串结束后自动开始",
-	"proposals.startOne": "开始这个讨论串",
-	"proposals.dismissOne": "不要这个",
-	"proposals.worktree": "独立 worktree",
-	"badge.waiting": "{count} 个讨论串在等你回复",
-	"badge.running": "{count} 个讨论串运行中",
-	"side.title": "项目",
-	"side.more": "展开其余 {count} 个",
-	"side.less": "收起",
-	"side.empty": "新建一个项目",
-	"side.mainRunning": "主对话运行中"
-};
-const en = {
-	"panel": "Projects",
-	"page.title": "Projects",
-	"page.new": "New project",
-	"page.newFrom": "New from a workspace",
-	"page.search": "Search projects…",
-	"page.sortBy": "Sort by",
-	"page.sort.activity": "Recent activity",
-	"page.sort.created": "Date created",
-	"page.sort.title": "Name",
-	"page.empty": "No projects yet. A project is one folder and one main conversation that can hand tasks to threads. Choose \"New project\", or \"Make project\" in a conversation's \"…\" menu.",
-	"page.noMatch": "No matching projects.",
-	"page.loadFailed": "Could not load projects: {error}",
-	"page.retry": "Retry",
-	"page.archived": "Archived · {count}",
-	"card.threads": "{count} threads",
-	"card.running": "{count} running",
-	"menu.more": "More actions",
-	"menu.pin": "Pin",
-	"menu.unpin": "Unpin",
-	"menu.notify": "Notifications",
-	"menu.settings": "Settings",
-	"menu.archive": "Archive",
-	"menu.unarchive": "Unarchive",
-	"menu.delete": "Delete",
-	"notify.all": "All new messages",
-	"notify.all.hint": "Including every thread's report",
-	"notify.all.short": "All",
-	"notify.attention": "Main conversation and what needs you",
-	"notify.attention.hint": "Main conversation replies and threads waiting for you",
-	"notify.attention.short": "Main",
-	"notify.waiting": "Only what needs you",
-	"notify.waiting.hint": "Only when a thread waits for your decision",
-	"notify.waiting.short": "Needs you",
-	"notify.none": "None",
-	"notify.none.hint": "No notifications",
-	"notify.none.short": "Off",
-	"delete.title": "Delete project \"{title}\"?",
-	"delete.description": "Only the project record is deleted. Its main conversation and threads stay as ordinary conversations.",
-	"delete.confirm": "Delete",
-	"common.cancel": "Cancel",
-	"common.close": "Close",
-	"directory.unavailable": "This thread’s worktree is unavailable",
-	"directory.switch": "Switch to project folder",
-	"directory.hint": "Confirm to continue working in the folder below, then resend any message that did not run.",
-	"git.title": "Project Git repository",
-	"git.hint": "Initialize a repository to track changes in this project.",
-	"git.initialize": "Initialize Git repository",
-	"git.later": "Not now",
-	"git.ready": "Git already manages this folder.",
-	"git.firstCommit": "The Git repository is ready. Make your first commit before creating a worktree.",
-	"new.title": "New project",
-	"new.name": "Name",
-	"new.namePlaceholder": "e.g. Vetoarc",
-	"new.folder": "Folder",
-	"new.recent": "Recent folders",
-	"new.chooseFolder": "Choose a folder…",
-	"new.change": "Change",
-	"new.pathPlaceholder": "/Users/me/code/app",
-	"new.pathHint": "The folder's full path; it is added as a workspace if it is not one yet.",
-	"new.pathOnly": "No folder picker here: type the full path, or pick one of the recent folders.",
-	"new.create": "Create project",
-	"new.failed": "Could not create the project: {error}",
-	"new.pickFailed": "Could not open the folder picker: {error}",
-	"settings.title": "Project settings",
-	"settings.general": "General",
-	"settings.memory": "Memory",
-	"settings.nameIcon": "Name and icon",
-	"settings.chooseIcon": "Choose an icon",
-	"settings.goal": "Goal",
-	"settings.goalHint": "The outcome you want the coordinator to work towards. Only the main conversation sees it.",
-	"settings.goalPlaceholder": "e.g. Bring the whole API's p95 latency under 200 ms",
-	"settings.folder": "Folder",
-	"settings.folderHint": "The main conversation and its threads work in this folder.",
-	"settings.instructions": "Project instructions",
-	"settings.instructionsHint": "Added to the system prompt of the main conversation and every thread: code style, reply language, folders to leave alone.",
-	"settings.instructionsPlaceholder": "e.g. Reply in English; do not touch vendor/; use Conventional Commits.",
-	"settings.saveFailed": "Could not save: {error}",
-	"settings.closeAgain": "Close again to leave without saving.",
-	"settings.usage": "Usage",
-	"settings.models": "Models",
-	"settings.mainModel": "Coordinator model",
-	"settings.mainModelHint": "The model of the main conversation, which manages and opens threads.",
-	"settings.mainEffort": "Coordinator thinking",
-	"settings.mainEffortHint": "How hard the main conversation thinks while managing threads.",
-	"settings.threadModel": "Thread model",
-	"settings.threadModelHint": "The default model of new threads.",
-	"settings.threadEffort": "Thread thinking",
-	"settings.threadEffortHint": "The default thinking strength of new threads.",
-	"settings.default": "Default ({name})",
-	"settings.loadingModels": "Loading models…",
-	"usage.hint": "Tokens used by the main conversation and each thread, from DSH's usage counters (no cost). Input includes cache reads and writes.",
-	"usage.loading": "Counting…",
-	"usage.session": "Conversation",
-	"usage.input": "Input",
-	"usage.output": "Output",
-	"usage.main": "Main conversation",
-	"notifyMsg.main": "Main conversation replied: {text}",
-	"notifyMsg.waiting": "Waiting for you: {text}",
-	"notifyMsg.finished": "{status}: {text}",
-	"menu.makeProject": "Make project",
-	"time.justNow": "just now",
-	"time.minutes": "{count} min ago",
-	"time.hours": "{count} h ago",
-	"time.days": "{count} d ago",
-	"tab.title": "Threads",
-	"tab.description": "Threads opened by the main conversation",
-	"tab.thread": "Thread",
-	"pane.resolve": "Mark resolved",
-	"pane.reopen": "Reopen",
-	"pane.openMain": "Open in main view",
-	"pane.stop": "Stop",
-	"pane.archive": "Archive",
-	"pane.unarchive": "Unarchive",
-	"pane.archived": "Archived",
-	"list.title": "Threads",
-	"list.search": "Search threads",
-	"list.noMatch": "No matching threads.",
-	"list.waiting": "Waiting for you",
-	"list.waitingEmpty": "Decisions, reviews and permission requests.",
-	"list.running": "Running",
-	"list.idle": "Idle",
-	"list.resolvedSection": "Resolved",
-	"list.resolvedEmpty": "Finished threads.",
-	"list.archivedSection": "Archived",
-	"list.files": "{count} files changed",
-	"ask.approval": "Waiting for your approval",
-	"ask.question": "Waiting for your answer",
-	"ask.planReview": "Waiting for you to review a plan",
-	"list.notProject": "This conversation is not a project, so it has no threads. Choose \"Make project\" in its \"…\" menu.",
-	"list.resolved": "resolved",
-	"header.threads": "Threads · {count}",
-	"header.running": "{count} running",
-	"header.waiting": "{count} waiting for you",
-	"header.backToMain": "Back to main conversation",
-	"resolved.notice": "This thread is resolved. ",
-	"resolved.hint": "Reopen it to send more messages.",
-	"resolved.reopen": "Reopen",
-	"card.open": "Open thread",
-	"card.replies": "{count} replies",
-	"card.decision": "Waiting for you: ",
-	"notice.report": "Thread reports · {count}",
-	"notice.brief": "Task from the main conversation",
-	"notice.reply": "Follow-up from the main conversation",
-	"notice.reminder": "Report reminder",
-	"status.done": "done",
-	"status.blocked": "blocked",
-	"status.needsDecision": "needs your decision",
-	"status.failed": "failed",
-	"status.noReport": "no report",
-	"status.running": "running",
-	"status.stopped": "stopped",
-	"proposals.title": "Suggested threads",
-	"proposals.start": "Start {count} threads",
-	"proposals.dismiss": "Dismiss all",
-	"proposals.queued": "Queued · starts when a running thread finishes",
-	"proposals.startOne": "Start this thread",
-	"proposals.dismissOne": "Dismiss",
-	"proposals.worktree": "Own worktree",
-	"badge.waiting": "{count} thread(s) waiting for you",
-	"badge.running": "{count} thread(s) running",
-	"side.title": "Projects",
-	"side.more": "Show {count} more",
-	"side.less": "Show less",
-	"side.empty": "Create a project",
-	"side.mainRunning": "Main conversation running"
-};
-/** Relative time like "3 天前", from an ISO timestamp. */
-function relativeTime(t, iso, now = Date.now()) {
-	const minutes = Math.floor((now - Date.parse(iso)) / 6e4);
-	if (!Number.isFinite(minutes) || minutes < 1) return t("time.justNow");
-	if (minutes < 60) return t("time.minutes", { count: minutes });
-	const hours = Math.floor(minutes / 60);
-	if (hours < 24) return t("time.hours", { count: hours });
-	return t("time.days", { count: Math.floor(hours / 24) });
 }
 // src/client/MakeProjectMenuItem.tsx
 /** "设为项目" in a session's "…" menu; hidden for threads and sessions that already are projects. */
@@ -1906,16 +1972,106 @@ function pickerUnavailable(failure) {
 	const message = failure instanceof Error ? failure.message : String(failure);
 	return /directory-picker\/unavailable|needs the native capability/i.test(message);
 }
+/** Retire a request even when the remote service resolves after cancellation. */
+function requestDirectory(list, path, onListing, onError) {
+	const request = new AbortController();
+	Promise.resolve().then(() => list(path, request.signal)).then((listing) => {
+		if (!request.signal.aborted) onListing(listing);
+	}, (error) => {
+		if (!request.signal.aborted) onError(error);
+	});
+	return () => request.abort();
+}
+// src/client/DirectoryBrowser.tsx
+function DirectoryBrowser({ initialPath, listDirectory, onSelect, onType, t }) {
+	const [navigation, navigate] = (0, react.useState)({ path: initialPath });
+	const [listing, setListing] = (0, react.useState)();
+	const [settled, setSettled] = (0, react.useState)();
+	const loading = settled?.navigation !== navigation;
+	const error = loading ? void 0 : settled?.error;
+	(0, react.useEffect)(() => requestDirectory(listDirectory, navigation.path, (next) => {
+		setListing(next);
+		setSettled({ navigation });
+	}, (failure) => {
+		setSettled({
+			navigation,
+			error: failure instanceof Error ? failure.message : String(failure)
+		});
+	}), [listDirectory, navigation]);
+	const entries = listing?.entries.filter((entry) => !entry.hidden);
+	return /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+		className: "dsht-folder-browser",
+		children: [
+			/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("nav", {
+				className: "dsht-folder-crumbs",
+				"aria-label": t("browse.path"),
+				children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)(Pill, {
+					onClick: () => navigate({ path: listing?.home }),
+					children: t("browse.home")
+				}), listing?.crumbs.map((entry) => /* @__PURE__ */ (0, react_jsx_runtime.jsx)(Pill, {
+					onClick: () => navigate({ path: entry.path }),
+					children: entry.name
+				}, entry.path))]
+			}),
+			listing === void 0 ? null : /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+				className: "dsht-mono dsht-folder-location",
+				children: listing.path
+			}),
+			/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+				className: "dsht-folder-entries",
+				"aria-busy": loading,
+				children: [
+					loading ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+						className: "dsht-hint",
+						role: "status",
+						children: t("browse.loading")
+					}) : null,
+					error === void 0 ? null : /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+						className: "dsht-error",
+						role: "alert",
+						children: t("browse.error", { error })
+					}),
+					entries?.map((entry) => /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("button", {
+						type: "button",
+						className: "dsht-folder-entry",
+						onClick: () => navigate({ path: entry.path }),
+						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)(FolderIcon, { size: 15 }), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", { children: entry.name })]
+					}, entry.path)),
+					!loading && error === void 0 && entries?.length === 0 ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+						className: "dsht-hint",
+						children: t("browse.empty")
+					}) : null,
+					!loading && error === void 0 && listing?.truncated ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+						className: "dsht-hint",
+						children: t("browse.truncated")
+					}) : null
+				]
+			}),
+			/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+				className: "dsht-folder-actions",
+				children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)(Pill, {
+					onClick: onType,
+					children: t("browse.type")
+				}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(Pill, {
+					primary: true,
+					disabled: loading || error !== void 0 || listing === void 0,
+					onClick: () => {
+						if (listing !== void 0 && !loading && error === void 0) onSelect(listing.path);
+					},
+					children: t("browse.select")
+				})]
+			})
+		]
+	});
+}
 // src/client/NewProjectDialog.tsx
 const basename = (path) => path.split(/[\\/]/).filter((part) => part.length > 0).pop() ?? path;
-function NewProjectDialog({ open, initialFolder, onClose, onCreated, workspaces, pickFolder, t }) {
+function NewProjectDialog({ open, initialFolder, onClose, onCreated, workspaces, pickFolder, listDirectory, t }) {
 	const [title, setTitle] = (0, react.useState)("");
 	/** The user typed the name; picking a folder no longer overwrites it. */
 	const [named, setNamed] = (0, react.useState)(false);
 	const [folder, setFolder] = (0, react.useState)(null);
-	const [typing, setTyping] = (0, react.useState)(false);
-	/** The folder picker does not exist in this deployment, so the path field is the only way in. */
-	const [typedOnly, setTypedOnly] = (0, react.useState)(false);
+	const [folderMode, setFolderMode] = (0, react.useState)("chosen");
 	const [recentOpen, setRecentOpen] = (0, react.useState)(false);
 	const [error, setError] = (0, react.useState)(null);
 	const [busy, setBusy] = (0, react.useState)(false);
@@ -1932,8 +2088,7 @@ function NewProjectDialog({ open, initialFolder, onClose, onCreated, workspaces,
 		setFolder(initialFolder ?? null);
 		setTitle(initialFolder === null || initialFolder === void 0 ? "" : basename(initialFolder));
 		setNamed(false);
-		setTyping(false);
-		setTypedOnly(false);
+		setFolderMode("chosen");
 		setRecentOpen(false);
 		setError(null);
 		setBusy(false);
@@ -1947,24 +2102,28 @@ function NewProjectDialog({ open, initialFolder, onClose, onCreated, workspaces,
 	const pick = async () => {
 		if (busy) return;
 		setError(null);
+		const mine = generation.current;
 		let picked;
 		try {
 			picked = await pickFolder();
 		} catch (failure) {
-			setError(t("new.pickFailed", { error: failure instanceof Error ? failure.message : String(failure) }));
+			if (generation.current === mine) {
+				setError(t("new.pickFailed", { error: failure instanceof Error ? failure.message : String(failure) }));
+				setFolderMode("type");
+			}
 			return;
 		}
-		if (picked === "unavailable") {
-			setTypedOnly(true);
-			setTyping(true);
-		} else if (picked !== null) choose(picked);
+		if (generation.current !== mine) return;
+		if (picked === "unavailable") setFolderMode("browse");
+		else if (picked !== null) choose(picked);
 	};
 	const folderPath = (folder ?? "").trim();
 	/** A typed folder still names the project after its basename, exactly like a picked one. */
 	const effectiveTitle = title.trim().length > 0 ? title.trim() : named ? "" : basename(folderPath);
-	const ready = folderPath.length > 0 && effectiveTitle.length > 0;
+	const ready = folderMode !== "browse" && folderPath.length > 0 && effectiveTitle.length > 0;
 	const close = () => {
-		if (busy) generation.current += 1;
+		generation.current += 1;
+		setFolderMode("chosen");
 		setRecentOpen(false);
 		onClose();
 	};
@@ -2066,8 +2225,7 @@ function NewProjectDialog({ open, initialFolder, onClose, onCreated, workspaces,
 									icon: /* @__PURE__ */ (0, react_jsx_runtime.jsx)(FolderIcon, { size: 16 }),
 									onSelect: () => {
 										choose(workspace.path);
-										setTyping(false);
-										setTypedOnly(false);
+										setFolderMode("chosen");
 										setRecentOpen(false);
 									},
 									children: /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("span", {
@@ -2079,7 +2237,16 @@ function NewProjectDialog({ open, initialFolder, onClose, onCreated, workspaces,
 									})
 								}, workspace.workspaceId))
 							})]
-						}), typing ? /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
+						}), folderMode === "browse" ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)(DirectoryBrowser, {
+							initialPath: folder ?? void 0,
+							listDirectory,
+							onSelect: (path) => {
+								choose(path);
+								setFolderMode("chosen");
+							},
+							onType: () => setFolderMode("type"),
+							t
+						}) : folderMode === "type" ? /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
 							className: "dsht-np-input dsht-mono",
 							value: folder ?? "",
 							placeholder: t("new.pathPlaceholder"),
@@ -2098,7 +2265,7 @@ function NewProjectDialog({ open, initialFolder, onClose, onCreated, workspaces,
 							}
 						}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
 							className: "dsht-hint",
-							children: typedOnly ? t("new.pathOnly") : t("new.pathHint")
+							children: t("new.pathHint")
 						})] }) : /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("button", {
 							type: "button",
 							className: `dsht-np-folder${folder === null ? " dsht-np-folder-empty" : ""}`,
@@ -2688,10 +2855,13 @@ function useProjectActions({ projects, t, pinSession, afterArchive }) {
 			});
 			await pinSession(project.mainSessionId, !project.pinned).catch(() => {});
 		}),
-		setNotify: (project, notify) => run(() => callHost("projects.update", {
-			id: project.id,
-			notify
-		})),
+		setNotify: (project, notify) => {
+			requestNotificationPermission(notify);
+			return run(() => callHost("projects.update", {
+				id: project.id,
+				notify
+			}));
+		},
 		openSettings: (project) => setSettingsId(project.id),
 		toggleArchive: (project) => run(async () => {
 			await callHost(project.archived ? "projects.unarchive" : "projects.archive", { id: project.id });
@@ -2870,7 +3040,7 @@ function sortProjects(projects, sort) {
 		return key(b).localeCompare(key(a));
 	});
 }
-function ProjectsPage({ t, useWorkspaces, useSessionStatus, openSession, pinSession, pickFolder, showProjects }) {
+function ProjectsPage({ t, useWorkspaces, useSessionStatus, openSession, pinSession, pickFolder, listDirectory, showProjects }) {
 	const { status, projects, error } = useProjects();
 	const [query, setQuery] = (0, react.useState)("");
 	const [sort, setSort] = (0, react.useState)("activity");
@@ -3058,6 +3228,7 @@ function ProjectsPage({ t, useWorkspaces, useSessionStatus, openSession, pinSess
 				},
 				workspaces,
 				pickFolder,
+				listDirectory,
 				t
 			}),
 			dialogs
@@ -3111,7 +3282,7 @@ function ProjectCard({ project, actions, openSession, t }) {
 				className: "dsht-project-meta",
 				children: [
 					/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", { children: relativeTime(t, project.lastActivity) }),
-					project.threads > 0 ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", { children: t("card.threads", { count: project.threads }) }) : null,
+					project.threads > 0 ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", { children: counted(t, "card.threads", project.threads) }) : null,
 					project.running > 0 ? /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("span", {
 						className: "dsht-running",
 						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", { className: "dsht-pulse" }), t("card.running", { count: project.running })]
@@ -3267,7 +3438,7 @@ function readCollapsed() {
 		return false;
 	}
 }
-function SidebarProjects({ t, useWorkspaces, useSessions, useSessionStatus, usePanelInfo, openSession, pinSession, pickFolder, selectPanel, closePhoneDrawer }) {
+function SidebarProjects({ t, useWorkspaces, useSessions, useSessionStatus, usePanelInfo, openSession, pinSession, pickFolder, listDirectory, selectPanel, closePhoneDrawer }) {
 	const { projects } = useProjects();
 	const { mains } = useKinds();
 	const [collapsed, setCollapsed] = (0, react.useState)(readCollapsed);
@@ -3402,6 +3573,7 @@ function SidebarProjects({ t, useWorkspaces, useSessions, useSessionStatus, useP
 			},
 			workspaces,
 			pickFolder,
+			listDirectory,
 			t
 		}),
 		dialogs
@@ -3412,16 +3584,21 @@ function SidebarProjects({ t, useWorkspaces, useSessions, useSessionStatus, useP
 * a question), a breathing dot while anything runs, else the project's icon.
 */
 function RowMark({ project, main, live, t }) {
-	const asking = [project.mainSessionId, ...main?.threadIds ?? []].filter((id) => live.asking.has(id)).length;
-	const waiting = (main?.waiting ?? 0) + asking;
+	const asking = live.asking.get(project.mainSessionId);
+	const waiting = waitingThreads(main, live.asking);
 	const threadsRunning = main?.running ?? project.running;
-	if (waiting > 0) return /* @__PURE__ */ (0, react_jsx_runtime.jsx)(ThreadGlyph, {
-		state: "waiting",
-		label: t("badge.waiting", { count: waiting })
-	});
+	if (asking !== void 0 || waiting > 0) {
+		const labels = [];
+		if (asking !== void 0) labels.push(t(asking === "approval" ? "side.mainApproval" : asking === "question" ? "side.mainQuestion" : "side.mainPlanReview"));
+		if (waiting > 0) labels.push(counted(t, "badge.waiting", waiting));
+		return /* @__PURE__ */ (0, react_jsx_runtime.jsx)(ThreadGlyph, {
+			state: "waiting",
+			label: labels.join(" · ")
+		});
+	}
 	if (threadsRunning > 0) return /* @__PURE__ */ (0, react_jsx_runtime.jsx)(ThreadGlyph, {
 		state: "running",
-		label: t("badge.running", { count: threadsRunning })
+		label: counted(t, "badge.running", threadsRunning)
 	});
 	if (live.running.has(project.mainSessionId)) return /* @__PURE__ */ (0, react_jsx_runtime.jsx)(ThreadGlyph, {
 		state: "running",
@@ -3607,6 +3784,14 @@ body,[class*="dsht-"]{
 .dsht-menu-message{padding:6px 10px;max-width:260px;font-size:12.5px;line-height:18px}
 .dsht-proposal-error{padding:2px 10px 6px;font-size:12.5px;line-height:18px}
 .dsht-hint{font-size:12px;line-height:17px;color:var(--dsw-alias-label-tertiary)}
+.dsht-folder-browser{min-width:0;display:grid;gap:6px;padding:8px;border:1px solid var(--dsht-line);border-radius:10px}
+.dsht-folder-crumbs,.dsht-folder-actions{display:flex;flex-wrap:wrap;gap:4px;min-width:0}
+.dsht-folder-location,.dsht-folder-crumbs button,.dsht-folder-entry span{min-width:0;overflow-wrap:anywhere}
+.dsht-folder-entries{max-height:min(200px,30vh);min-height:36px;overflow-y:auto}
+.dsht-folder-entry{width:100%;display:flex;align-items:center;gap:8px;padding:6px;border:0;border-radius:6px;background:transparent;color:inherit;text-align:start;cursor:pointer}
+.dsht-folder-entry svg{flex-shrink:0}
+.dsht-folder-entry:hover,.dsht-folder-entry:focus-visible{background:var(--dsw-alias-bg-layer-2)}
+.dsht-folder-actions{justify-content:flex-end}
 .dsht-buttons{display:flex;justify-content:flex-end;gap:8px}
 .dsht-danger.dsht-danger{background:var(--dsw-alias-state-error-primary,#e5484d);color:#fff}
 .dsht-icon-button{width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-tertiary);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:background .15s var(--dsht-ease),color .15s var(--dsht-ease)}
@@ -4184,7 +4369,7 @@ function ThreadRow({ thread, state, asking, t, onOpen }) {
 					children: [files.length === 0 ? null : /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("span", {
 						className: "dsht-chip dsht-count",
 						title: files.join("\n"),
-						"aria-label": t("list.files", { count: files.length }),
+						"aria-label": counted(t, "list.files", files.length),
 						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)(FileIcon, { kind: "doc" }), files.length]
 					}), branch === void 0 ? null : /* @__PURE__ */ (0, react_jsx_runtime.jsx)(BranchChip, { branch })]
 				})
@@ -4286,6 +4471,7 @@ function apply(root) {
 	};
 	const openThread = (threadId) => ctx.sidebarRight.openResource(threadAddress(threadId), { kind: CHAT_TAB_KIND });
 	const openThreadsList = () => ctx.sidebarRight.openTab(LIST_TAB_KIND);
+	const listDirectory = (path, signal) => ctx.uiWorkspace.listDirectory(path, signal);
 	ctx.slots.inject("main", () => ctx.slots.register({
 		name: "main",
 		key: PANEL_ID,
@@ -4294,6 +4480,7 @@ function apply(root) {
 			openSession,
 			pinSession,
 			pickFolder,
+			listDirectory,
 			showProjects
 		})
 	}, ProjectsPage));
@@ -4312,6 +4499,7 @@ function apply(root) {
 			openSession,
 			pinSession,
 			pickFolder,
+			listDirectory,
 			selectPanel: (panelId) => ctx.layout.selectPanel(panelId),
 			closePhoneDrawer
 		})

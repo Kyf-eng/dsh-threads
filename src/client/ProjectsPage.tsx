@@ -10,8 +10,9 @@ import {
 import { useEffect, useMemo, useState } from 'react'
 import { projectsStore, type ProjectView, useProjects } from './api.ts'
 import { FolderIcon, PlusIcon, ProjectIcon, SearchIcon } from './icons.tsx'
-import { type MessageKey, relativeTime, type Translate } from './locale.ts'
+import { counted, type MessageKey, relativeTime, type Translate } from './locale.ts'
 import { NewProjectDialog, type PickFolder, type WorkspaceOption } from './NewProjectDialog.tsx'
+import type { ListDirectory } from './picker.ts'
 import { type ProjectActions, ProjectMenu, useProjectActions } from './ProjectActions.tsx'
 import { threadsRevision } from './threads.ts'
 
@@ -28,6 +29,7 @@ export interface ProjectsPageProps {
   openSession: (sessionId: string) => void
   pinSession: (sessionId: string, pinned: boolean) => Promise<void>
   pickFolder: PickFolder
+  listDirectory: ListDirectory
   /** Bring this page back: DSH leaves it when the session it considers current gets archived. */
   showProjects: () => void
 }
@@ -44,7 +46,7 @@ export function sortProjects(projects: readonly ProjectView[], sort: Sort): Proj
   })
 }
 
-export function ProjectsPage({ t, useWorkspaces, useSessionStatus, openSession, pinSession, pickFolder, showProjects }: ProjectsPageProps) {
+export function ProjectsPage({ t, useWorkspaces, useSessionStatus, openSession, pinSession, pickFolder, listDirectory, showProjects }: ProjectsPageProps) {
   const { status, projects, error } = useProjects()
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState<Sort>('activity')
@@ -145,6 +147,7 @@ export function ProjectsPage({ t, useWorkspaces, useSessionStatus, openSession, 
         onCreated={(project) => { threadsRevision.bump(); openSession(project.mainSessionId) }}
         workspaces={workspaces}
         pickFolder={pickFolder}
+        listDirectory={listDirectory}
         t={t}
       />
 
@@ -178,7 +181,7 @@ function ProjectCard({ project, actions, openSession, t }: {
       </div>
       <div className="dsht-project-meta">
         <span>{relativeTime(t, project.lastActivity)}</span>
-        {project.threads > 0 ? <span>{t('card.threads', { count: project.threads })}</span> : null}
+        {project.threads > 0 ? <span>{counted(t, 'card.threads', project.threads)}</span> : null}
         {project.running > 0 ? <span className="dsht-running"><span className="dsht-pulse" />{t('card.running', { count: project.running })}</span> : null}
       </div>
     </div>

@@ -4,7 +4,7 @@ import { isAbsolute } from 'node:path'
 import { msg } from './messages.ts'
 import { type GitInspection, inspectProjectGit } from './project-git.ts'
 import { truncate } from './report.ts'
-import type { ThreadStore } from './store.ts'
+import { groupThreadsByMain, type ThreadStore } from './store.ts'
 import type { ModelChoice, NotifyLevel, ProjectRecord } from './types.ts'
 import { type Git, systemGit } from './worktree.ts'
 
@@ -12,6 +12,7 @@ const TITLE_MAX = 60
 const INSTRUCTIONS_MAX = 4000
 const GOAL_MAX = 8000
 const ICON_MAX = 40
+const USAGE_PARALLELISM = 4
 /** A full path in this system's own form, for the "write the full path" hint. */
 const FOLDER_EXAMPLE = process.platform === 'win32' ? 'C:\\Users\\me\\code\\app' : process.platform === 'darwin' ? '/Users/me/code/app' : '/home/me/code/app'
 
@@ -135,18 +136,22 @@ export class Projects {
     return this.deps.store.projectOfMain(main)
   }
 
+  records(): ProjectRecord[] {
+    return this.deps.store.projects()
+  }
+
   list(): ProjectSummary[] {
-    const { store } = this.deps
-    return store.projects().map((project) => {
-      const threads = store.threadsOf(project.mainSessionId)
-      const lastActivity = threads.reduce((latest, t) => (t.updatedAt > latest ? t.updatedAt : latest), project.updatedAt)
-      return {
-        ...project,
-        // Threads the user archived one by one no longer count.
-        threads: threads.filter((t) => !t.archived).length,
-        running: threads.filter((t) => t.status === 'starting' || t.status === 'running').length,
-        lastActivity,
+    const grouped = groupThreadsByMain(this.deps.store.threads())
+    return this.records().map((project) => {
+      let threads = 0
+      let running = 0
+      let lastActivity = project.updatedAt
+      for (const thread of grouped.get(project.mainSessionId) ?? []) {
+        if (!thread.archived) threads += 1
+        if (thread.status === 'starting' || thread.status === 'running') running += 1
+        if (thread.updatedAt > lastActivity) lastActivity = thread.updatedAt
       }
+      return { ...project, threads, running, lastActivity }
     })
   }
 
@@ -365,10 +370,14 @@ export class Projects {
       ...this.deps.store.threadsOf(project.mainSessionId).map((t) => ({ sessionId: t.id, kind: 'thread' as const, n: t.n, title: t.title })),
     ]
     const rows: UsageRow[] = []
-    for (const session of sessions) {
-      const buckets = await this.deps.host.sessionUsage(session.sessionId).catch(() => null)
-      const input = buckets === null ? 0 : buckets.uncachedInputTokens + buckets.cacheReadTokens + buckets.cacheWriteTokens
-      rows.push({ ...session, input, output: buckets?.outputTokens ?? 0 })
+    // Cold sessions require projection reads from disk. Limit the number of simultaneous reads.
+    for (let start = 0; start < sessions.length; start += USAGE_PARALLELISM) {
+      const batch = await Promise.all(sessions.slice(start, start + USAGE_PARALLELISM).map(async (session) => {
+        const buckets = await this.deps.host.sessionUsage(session.sessionId).catch(() => null)
+        const input = buckets === null ? 0 : buckets.uncachedInputTokens + buckets.cacheReadTokens + buckets.cacheWriteTokens
+        return { ...session, input, output: buckets?.outputTokens ?? 0 }
+      }))
+      rows.push(...batch)
     }
     const [main, ...threads] = rows
     threads.sort((a, b) => (b.input + b.output) - (a.input + a.output))

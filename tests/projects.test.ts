@@ -126,14 +126,15 @@ describe('project Git initialization', () => {
   it('keeps the project on an init failure and allows a retry', async () => {
     const folder = await mkdtemp(join(tmpdir(), 'dsh-threads-retry-'))
     let fail = true
-    const t = setup((cwd, args) => {
-      if (fail && args[0] === 'init') return Promise.reject(new Error('permission denied'))
+    const t = setup(async (cwd, args) => {
+      if (fail && args[0] === 'init') await writeFile(join(cwd, '.git'), 'invalid gitfile\n')
       return systemGit(cwd, args)
     })
     try {
       const project = await t.projects.create({ title: 'A', folder })
-      await expect(t.projects.initializeGit(project.id)).rejects.toThrow('permission denied')
+      await expect(t.projects.initializeGit(project.id)).rejects.toThrow('invalid gitfile')
       expect(t.store.project(project.id)?.folder).toBe(folder)
+      await rm(join(folder, '.git'))
       fail = false
       await expect(t.projects.initializeGit(project.id)).resolves.toBe('no-commit')
     } finally {

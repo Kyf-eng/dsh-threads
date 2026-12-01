@@ -17,7 +17,7 @@ import { RestoreDirectoryDock } from './RestoreDirectoryDock.tsx'
 import { CommandThreadCard, NoticeCard, TurnThreadsCard } from './ThreadCards.tsx'
 import { en, NS, type Translate, zh } from './locale.ts'
 import { MakeProjectMenuItem } from './MakeProjectMenuItem.tsx'
-import { pickerUnavailable } from './picker.ts'
+import { type ListDirectory, pickerUnavailable } from './picker.ts'
 import { ProjectsPage } from './ProjectsPage.tsx'
 import { RESOLVED_KIND, type ResolvedInteraction, syncResolved } from './resolved.ts'
 import { SidebarProjectsHost, useSidebarAnchor } from './SidebarProjects.tsx'
@@ -57,6 +57,7 @@ interface ClientContext {
     openSession(sessionId: string): void
     /** The host's folder chooser; throws `directory-picker/unavailable` where folders are browsed in-page. */
     pickDirectory(): Promise<string | null>
+    listDirectory: ListDirectory
   }
   workspaces: { pinSession(sessionId: string): Promise<void>; unpinSession(sessionId: string): Promise<void> }
   sessions: {
@@ -140,10 +141,11 @@ export function apply(root: Context): void {
   }
   const openThread = (threadId: string) => ctx.sidebarRight.openResource(threadAddress(threadId), { kind: CHAT_TAB_KIND })
   const openThreadsList = () => ctx.sidebarRight.openTab(LIST_TAB_KIND)
+  const listDirectory: ListDirectory = (path, signal) => ctx.uiWorkspace.listDirectory(path, signal)
 
   // Projects page and its sidebar entry (M2a).
   ctx.slots.inject('main', () => ctx.slots.register(
-    { name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ openSession, pinSession, pickFolder, showProjects }) },
+    { name: 'main', key: PANEL_ID, locale: NS, inject: () => ({ openSession, pinSession, pickFolder, listDirectory, showProjects }) },
     ProjectsPage as ComponentType<never>,
   ))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(
@@ -152,7 +154,7 @@ export function apply(root: Context): void {
   ))
   // The sidebar's own "Projects" section (SidebarProjects.tsx), portalled from an overlay entry.
   ctx.slots.inject('shell.overlay', () => ctx.slots.register(
-    { name: 'shell.overlay', id: 'dsh-threads-sidebar-projects', locale: NS, inject: () => ({ openSession, pinSession, pickFolder, selectPanel: (panelId: string) => ctx.layout.selectPanel(panelId), closePhoneDrawer }) },
+    { name: 'shell.overlay', id: 'dsh-threads-sidebar-projects', locale: NS, inject: () => ({ openSession, pinSession, pickFolder, listDirectory, selectPanel: (panelId: string) => ctx.layout.selectPanel(panelId), closePhoneDrawer }) },
     SidebarProjectsHost as ComponentType<never>,
   ))
   ctx.slots.inject('shell.overlay', () => ctx.slots.register(

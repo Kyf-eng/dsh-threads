@@ -152,7 +152,7 @@ const en = {
 	noticeReminder: "report reminder",
 	noNestedThreads: "A thread cannot open threads; put what you need in the decisions of thread_report and let the main conversation decide.",
 	emptyTask: "task is empty: write a complete brief.",
-	runningLimit: (running, max) => `${running} threads are already running (limit ${max}). Open this one after a thread reports, or do the work in the main conversation.`,
+	runningLimit: (running, max) => `${running} ${running === 1 ? "thread is" : "threads are"} already running (limit ${max}). Open this one after a thread reports, or do the work in the main conversation.`,
 	noPreset: (reason) => `Thread not opened: it could not keep the main conversation's permission mode (${reason}).`,
 	noWorktree: (reason) => `Could not give the thread a worktree: ${reason}`,
 	emptyMessage: "message is empty.",
@@ -206,7 +206,7 @@ const en = {
 	noteFallback: (text) => `(The thread did not call thread_report; this is its last reply) ${text}`,
 	noteNothing: "(The thread ended without a report or a reply; the user can open the thread to look.)",
 	noteDetails: (n) => `Details: thread_status { n: ${n} }, or have the user open the thread in the sidebar.`,
-	reportsSummary: (count) => `${count} thread reports`,
+	reportsSummary: (count) => `${count} thread ${count === 1 ? "report" : "reports"}`,
 	notARepository: (folder) => `The project folder ${folder} is not a git repository, so it cannot have a worktree. Open the thread without a worktree, or ask the user to initialize the repository first.`,
 	gitMissing: "git was not found: there is no git command on DeepSeek Harness's PATH, so the thread cannot have a worktree. Ask the user to install Git (Git for Windows on Windows), then quit DeepSeek Harness completely and reopen it; or open the thread without a worktree.",
 	gitFailed: (folder, detail) => `git failed in the project folder ${folder}, so the thread cannot have a worktree. git said: ${detail}. Open the thread without a worktree, or ask the user to sort out this git error first.`,
@@ -434,6 +434,29 @@ function composeNote(thread, report, fallbackText, maxChars, options = {}) {
 	else lines.push(m.noteNothing);
 	lines.push(m.noteDetails(thread.n));
 	return truncate(lines.join("\n"), maxChars);
+}
+// src/store.ts
+function byCreated(a, b) {
+	return a.createdAt.localeCompare(b.createdAt);
+}
+function emptyMain(id) {
+	return {
+		id,
+		autoWakeStreak: 0,
+		pendingNotes: []
+	};
+}
+function byNumber(a, b) {
+	return a.n - b.n;
+}
+function groupThreadsByMain(threads) {
+	const grouped = /* @__PURE__ */ new Map();
+	for (const thread of threads) {
+		const group = grouped.get(thread.mainSessionId);
+		if (group === void 0) grouped.set(thread.mainSessionId, [thread]);
+		else group.push(thread);
+	}
+	return grouped;
 }
 // src/worktree.ts
 const execFileAsync = promisify(execFile);
@@ -672,6 +695,7 @@ const TITLE_MAX$1 = 60;
 const INSTRUCTIONS_MAX = 4e3;
 const GOAL_MAX = 8e3;
 const ICON_MAX = 40;
+const USAGE_PARALLELISM = 4;
 /** A full path in this system's own form, for the "write the full path" hint. */
 const FOLDER_EXAMPLE = process.platform === "win32" ? "C:\\Users\\me\\code\\app" : process.platform === "darwin" ? "/Users/me/code/app" : "/home/me/code/app";
 /** A refusal shown to the user as-is (not a bug). */
@@ -711,15 +735,24 @@ var Projects = class {
 		const main = this.deps.store.thread(sessionId)?.mainSessionId ?? sessionId;
 		return this.deps.store.projectOfMain(main);
 	}
+	records() {
+		return this.deps.store.projects();
+	}
 	list() {
-		const { store } = this.deps;
-		return store.projects().map((project) => {
-			const threads = store.threadsOf(project.mainSessionId);
-			const lastActivity = threads.reduce((latest, t) => t.updatedAt > latest ? t.updatedAt : latest, project.updatedAt);
+		const grouped = groupThreadsByMain(this.deps.store.threads());
+		return this.records().map((project) => {
+			let threads = 0;
+			let running = 0;
+			let lastActivity = project.updatedAt;
+			for (const thread of grouped.get(project.mainSessionId) ?? []) {
+				if (!thread.archived) threads += 1;
+				if (thread.status === "starting" || thread.status === "running") running += 1;
+				if (thread.updatedAt > lastActivity) lastActivity = thread.updatedAt;
+			}
 			return {
 				...project,
-				threads: threads.filter((t) => !t.archived).length,
-				running: threads.filter((t) => t.status === "starting" || t.status === "running").length,
+				threads,
+				running,
 				lastActivity
 			};
 		});
@@ -945,14 +978,17 @@ var Projects = class {
 			title: t.title
 		}))];
 		const rows = [];
-		for (const session of sessions) {
-			const buckets = await this.deps.host.sessionUsage(session.sessionId).catch(() => null);
-			const input = buckets === null ? 0 : buckets.uncachedInputTokens + buckets.cacheReadTokens + buckets.cacheWriteTokens;
-			rows.push({
-				...session,
-				input,
-				output: buckets?.outputTokens ?? 0
-			});
+		for (let start = 0; start < sessions.length; start += USAGE_PARALLELISM) {
+			const batch = await Promise.all(sessions.slice(start, start + USAGE_PARALLELISM).map(async (session) => {
+				const buckets = await this.deps.host.sessionUsage(session.sessionId).catch(() => null);
+				const input = buckets === null ? 0 : buckets.uncachedInputTokens + buckets.cacheReadTokens + buckets.cacheWriteTokens;
+				return {
+					...session,
+					input,
+					output: buckets?.outputTokens ?? 0
+				};
+			}));
+			rows.push(...batch);
 		}
 		const [main, ...threads] = rows;
 		threads.sort((a, b) => b.input + b.output - (a.input + a.output));
@@ -1085,7 +1121,7 @@ function parse(schema, payload) {
 }
 function apiHandlers(deps) {
 	const { projects, manager, threadsOf, plugin } = deps;
-	const projectThreads = () => deps.threads().filter((t) => projects.ofMain(t.mainSessionId) !== void 0);
+	const projectThreads = (mainIds) => deps.threads().filter((t) => mainIds.has(t.mainSessionId));
 	const requireThread = (id) => {
 		const thread = deps.thread(id);
 		if (thread === void 0) throw new ProjectError(msg().threadNotFound);
@@ -1153,26 +1189,38 @@ function apiHandlers(deps) {
 		"threads.archive": async (payload) => summarize(await manager.setArchived(parse(idInput, payload).id, true)),
 		"threads.unarchive": async (payload) => summarize(await manager.setArchived(parse(idInput, payload).id, false)),
 		/** Ids of every resolved thread; the client locks their composers. */
-		"threads.resolved": () => projectThreads().filter((t) => t.resolved).map((t) => t.id),
-		/** Which sessions are threads and which are project main conversations (sidebar row badges). */
+		"threads.resolved": () => projectThreads(new Set(projects.records().map((p) => p.mainSessionId))).filter((t) => t.resolved).map((t) => t.id),
 		/**
 		* Thread ids (hidden from the sidebar) and, per project main conversation, how many threads
 		* it has, how many run and how many wait on the user (its row shows ↳N and a state mark).
 		*/
-		"sessions.kinds": () => ({
-			threads: projectThreads().map((t) => t.id),
-			mains: projects.list().map((p) => {
-				const threads = threadsOf(p.mainSessionId);
-				return {
-					id: p.mainSessionId,
-					icon: p.icon,
-					threads: threads.filter((t) => !t.archived).length,
-					running: threads.filter((t) => t.status === "running" || t.status === "starting").length,
-					waiting: threads.filter(isWaiting).length,
-					threadIds: threads.filter((t) => !t.archived).map((t) => t.id)
-				};
-			})
-		}),
+		"sessions.kinds": () => {
+			const records = projects.records();
+			const threads = projectThreads(new Set(records.map((p) => p.mainSessionId)));
+			const grouped = groupThreadsByMain(threads);
+			return {
+				threads: threads.map((t) => t.id),
+				mains: records.map((p) => {
+					const threadIds = [];
+					const waitingThreadIds = [];
+					let running = 0;
+					for (const thread of (grouped.get(p.mainSessionId) ?? []).sort(byNumber)) {
+						if (!thread.archived) threadIds.push(thread.id);
+						if (thread.status === "running" || thread.status === "starting") running += 1;
+						if (isWaiting(thread)) waitingThreadIds.push(thread.id);
+					}
+					return {
+						id: p.mainSessionId,
+						icon: p.icon,
+						threads: threadIds.length,
+						running,
+						waiting: waitingThreadIds.length,
+						waitingThreadIds,
+						threadIds
+					};
+				})
+			};
+		},
 		"proposals.list": (payload) => manager.proposals(parse(mainInput, payload).mainSessionId),
 		"proposals.start": (payload) => {
 			const { mainSessionId, ids } = parse(proposalsInput, payload);
@@ -2857,20 +2905,6 @@ function registerRpc(connection, handlers) {
 		fetch: (request) => dispatchRpc(handlers, request)
 	});
 }
-// src/store.ts
-function byCreated(a, b) {
-	return a.createdAt.localeCompare(b.createdAt);
-}
-function emptyMain(id) {
-	return {
-		id,
-		autoWakeStreak: 0,
-		pendingNotes: []
-	};
-}
-function byNumber(a, b) {
-	return a.n - b.n;
-}
 // src/storage.ts
 const reportSchema = z.object({
 	status: z.enum([
@@ -3077,7 +3111,8 @@ async function apply(ctx, config) {
 		const text = textOf(message.content) ?? "";
 		manager.onInbox(agent.id, message.source.kind, Number(agent.session.seq), text).catch(fail);
 	});
-	ctx.on("agent/pre-step", ({ agent }, next) => manager.directoryRecovery(agent.id) === null ? next() : Promise.resolve({ kind: "reject" }));
+	ctx.on("system-prompt/assemble", (assembly, { agent }, next) => agent === void 0 || manager.directoryRecovery(agent.id) === null ? next() : Promise.resolve(assembly), { prepend: true });
+	ctx.on("agent/pre-step", ({ agent }, next) => manager.directoryRecovery(agent.id) === null ? next() : Promise.resolve({ kind: "reject" }), { prepend: true });
 	installPerAgent(ctx, manager, projects, config);
 	registerThreadCommand(ctx, manager, name$1);
 	manager.recover().catch(fail);

@@ -5,7 +5,7 @@
 // `data-row-key` (`session:<id>`, `workspace:<id>`, and the `overflow:<id>` "show N more" row).
 import { useSyncExternalStore } from 'react'
 import { callHost } from './api.ts'
-import { threadsRevision } from './threads.ts'
+import { type AskKind, threadsRevision } from './threads.ts'
 
 export interface MainKind {
   icon: string
@@ -13,8 +13,16 @@ export interface MainKind {
   running: number
   /** Threads that reported needs_decision or blocked. */
   waiting: number
+  waitingThreadIds?: readonly string[]
   /** The project's threads, to see which of them wait on an approval or a question. */
   threadIds: readonly string[]
+}
+
+export function waitingThreads(main: MainKind | undefined, asking: ReadonlyMap<string, AskKind>): number {
+  if (main === undefined) return 0
+  const ids = new Set(main.waitingThreadIds)
+  for (const id of main.threadIds) if (asking.has(id)) ids.add(id)
+  return ids.size + (main.waitingThreadIds === undefined ? main.waiting : 0)
 }
 
 interface Kinds {

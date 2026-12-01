@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { wantsNotification } from '../../src/client/notify.ts'
+import { describe, expect, it, vi } from 'vitest'
+import { requestNotificationPermission, startNotifications, wantsNotification } from '../../src/client/notify.ts'
 
 describe('wantsNotification', () => {
   it('follows Claude-style levels', () => {
@@ -11,4 +11,40 @@ describe('wantsNotification', () => {
     ] as const
     for (const [level, kind, waiting, expected] of cases) expect(wantsNotification(level, kind, waiting)).toBe(expected)
   })
+})
+
+it('requests notification permission only from the enable action', async () => {
+  vi.useFakeTimers()
+  const requestPermission = vi.fn(async () => 'granted')
+  const delivery = vi.fn()
+  vi.stubGlobal('Notification', Object.assign(delivery, { permission: 'default', requestPermission }))
+  const fetch = vi.fn()
+  vi.stubGlobal('fetch', fetch)
+  let running = true
+  let listener = () => {}
+  const stop = startNotifications({
+    status: {
+      getSnapshot: () => new Map([['session-1', { running }]]),
+      subscribe: (next) => { listener = next; return () => {} },
+    },
+    openSession: () => {},
+    openThread: () => {},
+    t: (key) => key,
+  })
+  try {
+    running = false
+    listener()
+    await vi.advanceTimersByTimeAsync(650)
+    expect(requestPermission).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalled()
+    expect(delivery).not.toHaveBeenCalled()
+    requestNotificationPermission('none')
+    expect(requestPermission).not.toHaveBeenCalled()
+    requestNotificationPermission('attention')
+    expect(requestPermission).toHaveBeenCalledOnce()
+  } finally {
+    stop()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
 })

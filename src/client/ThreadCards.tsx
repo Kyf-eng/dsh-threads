@@ -1,13 +1,13 @@
 // Thread cards in the transcript, modelled on Claude's: the notice that replaces "收到执行请求",
 // the turn-tail "↳ N 条回复" card listing the threads a turn opened, and the card under a
 // `/thread <task>` command row.
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { CommandNodeData, NoticeData } from './chat.ts'
 import { OPENED_KEY } from './chat.ts'
 import { glyphState, reportGlyph } from './glyphs.tsx'
 import { ThreadsIcon } from './icons.tsx'
-import type { MessageKey, Translate } from './locale.ts'
-import { type ThreadCardInfo, type ThreadView, useHostValue, useLive, type UseStatus, useThreadsRevision } from './threads.ts'
+import { counted, type MessageKey, type Translate } from './locale.ts'
+import { type ThreadCardInfo, type ThreadView, threadsRevision, useHostValue, useLive, type UseStatus, useThreadsRevision } from './threads.ts'
 import { CardHead, RepliesIcon, ThreadItem } from './ui.tsx'
 
 
@@ -76,7 +76,7 @@ function ReportCard({ cards, sessionId, useSessionStatus, t, openThread }: {
   const byId = new Map((threads ?? []).map((thread) => [thread.id, thread]))
   return (
     <div className="dsht-card">
-      <CardHead icon={<ThreadsIcon size={14} />}>{t('notice.report', { count: cards.length })}</CardHead>
+      <CardHead icon={<ThreadsIcon size={14} />}>{counted(t, 'notice.report', cards.length)}</CardHead>
       <div className="dsht-items">
         {waitingFirst(cards).map((card) => {
           const thread = byId.get(card.threadId)
@@ -131,7 +131,7 @@ export function TurnThreadsCard({ turn, sessionId, useSessionStatus, t, openThre
   const byId = new Map((threads ?? []).map((thread) => [thread.id, thread]))
   return (
     <div className="dsht-card dsht-replies">
-      <CardHead icon={<RepliesIcon />}>{t('card.replies', { count: opened.length })}</CardHead>
+      <CardHead icon={<RepliesIcon />}>{counted(t, 'card.replies', opened.length)}</CardHead>
       <div className="dsht-items">
         {opened.map((card) => (
           <OpenedItem key={card.threadId} card={card} thread={byId.get(card.threadId)} live={live} t={t} openThread={openThread} />
@@ -149,10 +149,26 @@ export function CommandThreadCard({ node, sessionId, useSessionStatus, t, openTh
   t: Translate
   openThread: (threadId: string) => void
 }) {
+  if (node.data.n === null) return <RefreshThreadViews />
+  return <OpenedCommandCard n={node.data.n} sessionId={sessionId} useSessionStatus={useSessionStatus} t={t} openThread={openThread} />
+}
+
+function RefreshThreadViews() {
+  useEffect(() => threadsRevision.bump(), [])
+  return null
+}
+
+function OpenedCommandCard({ n, sessionId, useSessionStatus, t, openThread }: {
+  n: number
+  sessionId: string
+  useSessionStatus: UseStatus
+  t: Translate
+  openThread: (threadId: string) => void
+}) {
   const revision = useThreadsRevision()
   const live = useLive(useSessionStatus)
   const threads = useHostValue<ThreadView[]>('threads.list', { mainSessionId: sessionId }, [sessionId, live.key, revision])
-  const thread = threads?.find((candidate) => candidate.n === node.data.n)
+  const thread = threads?.find((candidate) => candidate.n === n)
   if (thread === undefined) return null
   const card: ThreadCardInfo = { threadId: thread.id, n: thread.n, title: thread.title }
   return (

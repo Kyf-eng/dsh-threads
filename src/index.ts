@@ -53,9 +53,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     const text = textOf(message.content as { type: string; text?: string }[] | undefined) ?? ''
     manager.onInbox(agent.id, message.source.kind, Number(agent.session.seq), text).catch(fail)
   })
+  // DSH assembles the prompt before its pre-step gate. Its directory hook otherwise
+  // restores a missing worktree during that assembly, before asking the user.
+  ctx.on('system-prompt/assemble', (assembly, { agent }, next) => agent === undefined || manager.directoryRecovery(agent.id) === null
+    ? next() : Promise.resolve(assembly), { prepend: true })
   // Reject before admitting any model step, including direct input and automatic wakes.
   ctx.on('agent/pre-step', ({ agent }, next) => manager.directoryRecovery(agent.id) === null
-    ? next() : Promise.resolve({ kind: 'reject' }))
+    ? next() : Promise.resolve({ kind: 'reject' }), { prepend: true })
 
   installPerAgent(ctx, manager, projects, config)
   registerThreadCommand(ctx, manager, pkg.name)

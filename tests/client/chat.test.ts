@@ -52,4 +52,10 @@ describe('threadCommandDefinition', () => {
     expect(node('cleanup', 'success', msg().cleanupNone)).toBeNull()
     expect(node('-w 写文档', 'error', msg().openFailed('#2 正在运行'))).toBeNull()
   })
+
+  it('refreshes the live views after a confirmed directory change', () => {
+    expect(node('cleanup confirm', 'success', 'Cleaned')).toMatchObject({ data: { n: null }, anchorSeq: 11 })
+    expect(node('restore confirm', 'success', 'Switched back')).toMatchObject({ data: { n: null } })
+    expect(node('restore confirm', 'error', 'Unavailable')).toBeNull()
+  })
 })

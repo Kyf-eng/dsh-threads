@@ -34,6 +34,16 @@ export function byNumber(a: ThreadRecord, b: ThreadRecord): number {
   return a.n - b.n
 }
 
+export function groupThreadsByMain(threads: readonly ThreadRecord[]): Map<string, ThreadRecord[]> {
+  const grouped = new Map<string, ThreadRecord[]>()
+  for (const thread of threads) {
+    const group = grouped.get(thread.mainSessionId)
+    if (group === undefined) grouped.set(thread.mainSessionId, [thread])
+    else group.push(thread)
+  }
+  return grouped
+}
+
 /** In-memory store for tests. */
 export function memoryStore(): ThreadStore {
   const threads = new Map<string, ThreadRecord>()

@@ -5,6 +5,7 @@ import { msg } from './messages.ts'
 import { ProjectError, type Projects } from './projects.ts'
 import type { RpcHandlers } from './rpc.ts'
 import { plainLine, truncate } from './report.ts'
+import { byNumber, groupThreadsByMain } from './store.ts'
 import type { NotifyLevel, ThreadRecord } from './types.ts'
 
 const createInput = z.object({
@@ -112,7 +113,7 @@ export function apiHandlers(deps: {
 }): RpcHandlers {
   const { projects, manager, threadsOf, plugin } = deps
   // Threads of a deleted project are ordinary conversations again: not hidden, not locked.
-  const projectThreads = () => deps.threads().filter((t) => projects.ofMain(t.mainSessionId) !== undefined)
+  const projectThreads = (mainIds: ReadonlySet<string>) => deps.threads().filter((t) => mainIds.has(t.mainSessionId))
   const requireThread = (id: string) => {
     const thread = deps.thread(id)
     if (thread === undefined) throw new ProjectError(msg().threadNotFound)
@@ -167,27 +168,31 @@ export function apiHandlers(deps: {
     'threads.archive': async (payload) => summarize(await manager.setArchived(parse(idInput, payload).id, true)),
     'threads.unarchive': async (payload) => summarize(await manager.setArchived(parse(idInput, payload).id, false)),
     /** Ids of every resolved thread; the client locks their composers. */
-    'threads.resolved': () => projectThreads().filter((t) => t.resolved).map((t) => t.id),
-    /** Which sessions are threads and which are project main conversations (sidebar row badges). */
+    'threads.resolved': () => projectThreads(new Set(projects.records().map((p) => p.mainSessionId)))
+      .filter((t) => t.resolved).map((t) => t.id),
     /**
      * Thread ids (hidden from the sidebar) and, per project main conversation, how many threads
      * it has, how many run and how many wait on the user (its row shows ↳N and a state mark).
      */
-    'sessions.kinds': () => ({
-      threads: projectThreads().map((t) => t.id),
-      mains: projects.list().map((p) => {
-        const threads = threadsOf(p.mainSessionId)
-        return {
-          id: p.mainSessionId,
-          icon: p.icon,
-          threads: threads.filter((t) => !t.archived).length,
-          running: threads.filter((t) => t.status === 'running' || t.status === 'starting').length,
-          waiting: threads.filter(isWaiting).length,
-          // The browser marks a project waiting while any of these holds an approval or a question.
-          threadIds: threads.filter((t) => !t.archived).map((t) => t.id),
-        }
-      }),
-    }),
+    'sessions.kinds': () => {
+      const records = projects.records()
+      const threads = projectThreads(new Set(records.map((p) => p.mainSessionId)))
+      const grouped = groupThreadsByMain(threads)
+      return {
+        threads: threads.map((t) => t.id),
+        mains: records.map((p) => {
+          const threadIds: string[] = []
+          const waitingThreadIds: string[] = []
+          let running = 0
+          for (const thread of (grouped.get(p.mainSessionId) ?? []).sort(byNumber)) {
+            if (!thread.archived) threadIds.push(thread.id)
+            if (thread.status === 'running' || thread.status === 'starting') running += 1
+            if (isWaiting(thread)) waitingThreadIds.push(thread.id)
+          }
+          return { id: p.mainSessionId, icon: p.icon, threads: threadIds.length, running, waiting: waitingThreadIds.length, waitingThreadIds, threadIds }
+        }),
+      }
+    },
     'proposals.list': (payload) => manager.proposals(parse(mainInput, payload).mainSessionId),
     'proposals.start': (payload) => {
       const { mainSessionId, ids } = parse(proposalsInput, payload)

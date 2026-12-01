@@ -18,9 +18,11 @@ import {
   SIDEBAR_VISIBLE,
   sidebarProjects,
   useKinds,
+  waitingThreads,
 } from './kinds.ts'
-import type { Translate } from './locale.ts'
+import { counted, type Translate } from './locale.ts'
 import { NewProjectDialog, type PickFolder, type WorkspaceOption } from './NewProjectDialog.tsx'
+import type { ListDirectory } from './picker.ts'
 import { ProjectMenu, useProjectActions } from './ProjectActions.tsx'
 import { sameList } from './ProjectsPage.tsx'
 import { type Live, threadsRevision, useLive, type UseStatus } from './threads.ts'
@@ -73,6 +75,7 @@ export interface SidebarProjectsProps {
   openSession: (sessionId: string) => void
   pinSession: (sessionId: string, pinned: boolean) => Promise<void>
   pickFolder: PickFolder
+  listDirectory: ListDirectory
   /** Show a panel by id (`ctx.layout.selectPanel`). */
   selectPanel: (panelId: string) => void
   /** Close the phone drawer, which is where this section lives on a phone. */
@@ -130,7 +133,7 @@ function readCollapsed(): boolean {
   }
 }
 
-function SidebarProjects({ t, useWorkspaces, useSessions, useSessionStatus, usePanelInfo, openSession, pinSession, pickFolder, selectPanel, closePhoneDrawer }: SidebarProjectsProps) {
+function SidebarProjects({ t, useWorkspaces, useSessions, useSessionStatus, usePanelInfo, openSession, pinSession, pickFolder, listDirectory, selectPanel, closePhoneDrawer }: SidebarProjectsProps) {
   const { projects } = useProjects()
   const { mains } = useKinds()
   const [collapsed, setCollapsed] = useState(readCollapsed)
@@ -221,6 +224,7 @@ function SidebarProjects({ t, useWorkspaces, useSessions, useSessionStatus, useP
         onCreated={(project) => { threadsRevision.bump(); openSession(project.mainSessionId) }}
         workspaces={workspaces}
         pickFolder={pickFolder}
+        listDirectory={listDirectory}
         t={t}
       />
       {dialogs}
@@ -233,11 +237,16 @@ function SidebarProjects({ t, useWorkspaces, useSessions, useSessionStatus, useP
  * a question), a breathing dot while anything runs, else the project's icon.
  */
 function RowMark({ project, main, live, t }: { project: ProjectView; main: MainKind | undefined; live: Live; t: Translate }) {
-  const asking = [project.mainSessionId, ...(main?.threadIds ?? [])].filter((id) => live.asking.has(id)).length
-  const waiting = (main?.waiting ?? 0) + asking
+  const asking = live.asking.get(project.mainSessionId)
+  const waiting = waitingThreads(main, live.asking)
   const threadsRunning = main?.running ?? project.running
-  if (waiting > 0) return <ThreadGlyph state="waiting" label={t('badge.waiting', { count: waiting })} />
-  if (threadsRunning > 0) return <ThreadGlyph state="running" label={t('badge.running', { count: threadsRunning })} />
+  if (asking !== undefined || waiting > 0) {
+    const labels = []
+    if (asking !== undefined) labels.push(t(asking === 'approval' ? 'side.mainApproval' : asking === 'question' ? 'side.mainQuestion' : 'side.mainPlanReview'))
+    if (waiting > 0) labels.push(counted(t, 'badge.waiting', waiting))
+    return <ThreadGlyph state="waiting" label={labels.join(' · ')} />
+  }
+  if (threadsRunning > 0) return <ThreadGlyph state="running" label={counted(t, 'badge.running', threadsRunning)} />
   if (live.running.has(project.mainSessionId)) return <ThreadGlyph state="running" label={t('side.mainRunning')} />
   return <span className="dsht-row-icon"><ProjectIcon id={project.icon} size={14} /></span>
 }

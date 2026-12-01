@@ -174,6 +174,14 @@ body,[class*="dsht-"]{
 .dsht-menu-message{padding:6px 10px;max-width:260px;font-size:12.5px;line-height:18px}
 .dsht-proposal-error{padding:2px 10px 6px;font-size:12.5px;line-height:18px}
 .dsht-hint{font-size:12px;line-height:17px;color:var(--dsw-alias-label-tertiary)}
+.dsht-folder-browser{min-width:0;display:grid;gap:6px;padding:8px;border:1px solid var(--dsht-line);border-radius:10px}
+.dsht-folder-crumbs,.dsht-folder-actions{display:flex;flex-wrap:wrap;gap:4px;min-width:0}
+.dsht-folder-location,.dsht-folder-crumbs button,.dsht-folder-entry span{min-width:0;overflow-wrap:anywhere}
+.dsht-folder-entries{max-height:min(200px,30vh);min-height:36px;overflow-y:auto}
+.dsht-folder-entry{width:100%;display:flex;align-items:center;gap:8px;padding:6px;border:0;border-radius:6px;background:transparent;color:inherit;text-align:start;cursor:pointer}
+.dsht-folder-entry svg{flex-shrink:0}
+.dsht-folder-entry:hover,.dsht-folder-entry:focus-visible{background:var(--dsw-alias-bg-layer-2)}
+.dsht-folder-actions{justify-content:flex-end}
 .dsht-buttons{display:flex;justify-content:flex-end;gap:8px}
 .dsht-danger.dsht-danger{background:var(--dsw-alias-state-error-primary,#e5484d);color:#fff}
 .dsht-icon-button{width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-tertiary);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:background .15s var(--dsht-ease),color .15s var(--dsht-ease)}

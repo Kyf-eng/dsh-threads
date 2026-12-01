@@ -1,8 +1,6 @@
 // "新建项目", after Claude's: a name and a folder chosen with the system folder picker
-// (Electron's on Desktop, the host's elsewhere; see `pickFolder` in index.tsx). A typed path
-// is the fallback where no native picker exists (Web deployments whose picker only browses
-// in-page), the same fallback the host's own "add workspace" has: asking for the folder then
-// silently lands in the path field instead of failing.
+// (Electron's on Desktop, the host's elsewhere; see `pickFolder` in index.tsx).
+// On Web, browse the host's directories or enter an absolute path.
 //
 // DOM shape matters: dsh-web-mobile (the phone layout plugin) treats any `[aria-modal="true"]`
 // dialog whose FIRST child's LAST child holds a <button> as its settings sheet and transposes
@@ -14,9 +12,11 @@
 import { Button, IconChevronDownOutlineRegular, Menu, MenuItemButton, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useRef, useState } from 'react'
 import { callHost, refreshProjects, type CreatedProject, type ProjectView } from './api.ts'
+import { DirectoryBrowser } from './DirectoryBrowser.tsx'
 import { offerGitInit } from './GitInitCard.tsx'
 import { FolderIcon } from './icons.tsx'
 import type { Translate } from './locale.ts'
+import type { ListDirectory } from './picker.ts'
 import { CloseIcon } from './ui.tsx'
 
 export interface WorkspaceOption {
@@ -30,7 +30,7 @@ export type PickFolder = () => Promise<string | null | 'unavailable'>
 
 const basename = (path: string) => path.split(/[\\/]/).filter((part) => part.length > 0).pop() ?? path
 
-export function NewProjectDialog({ open, initialFolder, onClose, onCreated, workspaces, pickFolder, t }: {
+export function NewProjectDialog({ open, initialFolder, onClose, onCreated, workspaces, pickFolder, listDirectory, t }: {
   open: boolean
   /** Preselected folder (the page's "new from workspace" menu). */
   initialFolder?: string | null
@@ -38,15 +38,14 @@ export function NewProjectDialog({ open, initialFolder, onClose, onCreated, work
   onCreated: (project: ProjectView) => void
   workspaces: readonly WorkspaceOption[]
   pickFolder: PickFolder
+  listDirectory: ListDirectory
   t: Translate
 }) {
   const [title, setTitle] = useState('')
   /** The user typed the name; picking a folder no longer overwrites it. */
   const [named, setNamed] = useState(false)
   const [folder, setFolder] = useState<string | null>(null)
-  const [typing, setTyping] = useState(false)
-  /** The folder picker does not exist in this deployment, so the path field is the only way in. */
-  const [typedOnly, setTypedOnly] = useState(false)
+  const [folderMode, setFolderMode] = useState<'chosen' | 'browse' | 'type'>('chosen')
   const [recentOpen, setRecentOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -65,8 +64,7 @@ export function NewProjectDialog({ open, initialFolder, onClose, onCreated, work
     setFolder(initialFolder ?? null)
     setTitle(initialFolder === null || initialFolder === undefined ? '' : basename(initialFolder))
     setNamed(false)
-    setTyping(false)
-    setTypedOnly(false)
+    setFolderMode('chosen')
     setRecentOpen(false)
     setError(null)
     setBusy(false)
@@ -82,28 +80,32 @@ export function NewProjectDialog({ open, initialFolder, onClose, onCreated, work
   const pick = async () => {
     if (busy) return
     setError(null)
+    const mine = generation.current
     let picked: string | null | 'unavailable'
     try {
       picked = await pickFolder()
     } catch (failure) {
-      setError(t('new.pickFailed', { error: failure instanceof Error ? failure.message : String(failure) }))
+      if (generation.current === mine) {
+        setError(t('new.pickFailed', { error: failure instanceof Error ? failure.message : String(failure) }))
+        setFolderMode('type')
+      }
       return
     }
-    if (picked === 'unavailable') {
-      setTypedOnly(true)
-      setTyping(true)
-    } else if (picked !== null) choose(picked)
+    if (generation.current !== mine) return
+    if (picked === 'unavailable') setFolderMode('browse')
+    else if (picked !== null) choose(picked)
   }
 
   const folderPath = (folder ?? '').trim()
   /** A typed folder still names the project after its basename, exactly like a picked one. */
   const effectiveTitle = title.trim().length > 0 ? title.trim() : named ? '' : basename(folderPath)
-  const ready = folderPath.length > 0 && effectiveTitle.length > 0
+  const ready = folderMode !== 'browse' && folderPath.length > 0 && effectiveTitle.length > 0
 
   const close = () => {
     // Closing while the create is in flight is allowed (a stalled request must never trap the
     // dialog), but the result only navigates when the user is still looking at it.
-    if (busy) generation.current += 1
+    generation.current += 1
+    setFolderMode('chosen')
     setRecentOpen(false)
     onClose()
   }
@@ -162,7 +164,7 @@ export function NewProjectDialog({ open, initialFolder, onClose, onCreated, work
                   )}>
                   {workspaces.map((workspace) => (
                     <MenuItemButton key={workspace.workspaceId} icon={<FolderIcon size={16} />}
-                      onSelect={() => { choose(workspace.path); setTyping(false); setTypedOnly(false); setRecentOpen(false) }}>
+                      onSelect={() => { choose(workspace.path); setFolderMode('chosen'); setRecentOpen(false) }}>
                       <span className="dsht-menu-two">
                         <span>{workspace.title}</span>
                         <span className="dsht-menu-sub">{workspace.path}</span>
@@ -172,7 +174,10 @@ export function NewProjectDialog({ open, initialFolder, onClose, onCreated, work
                 </Menu>
               )}
             </div>
-            {typing ? (
+            {folderMode === 'browse' ? (
+              <DirectoryBrowser initialPath={folder ?? undefined} listDirectory={listDirectory}
+                onSelect={(path) => { choose(path); setFolderMode('chosen') }} onType={() => setFolderMode('type')} t={t} />
+            ) : folderMode === 'type' ? (
               <>
                 <input className="dsht-np-input dsht-mono" value={folder ?? ''} placeholder={t('new.pathPlaceholder')} spellCheck={false}
                   autoCapitalize="off" autoCorrect="off"
@@ -180,7 +185,7 @@ export function NewProjectDialog({ open, initialFolder, onClose, onCreated, work
                   onCompositionStart={() => { composing.current = true }}
                   onCompositionEnd={() => { composing.current = false }}
                   onBlur={() => { if (!named && (folder ?? '').trim().length > 0) setTitle(basename(folder ?? '')) }} />
-                <span className="dsht-hint">{typedOnly ? t('new.pathOnly') : t('new.pathHint')}</span>
+                <span className="dsht-hint">{t('new.pathHint')}</span>
               </>
             ) : (
               <button type="button" className={`dsht-np-folder${folder === null ? ' dsht-np-folder-empty' : ''}`} onClick={() => { void pick() }}>

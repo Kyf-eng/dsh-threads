@@ -139,7 +139,7 @@ export const openedDefinition = {
 /** `/thread stop <n>`, `/thread cleanup [confirm]` and a bare `/thread` open no thread. */
 export function opensThread(args: unknown): boolean {
   const text = typeof args === 'string' ? args.trim() : ''
-  return text.length > 0 && !/^(stop|cleanup)(\s|$)/.test(text)
+  return text.length > 0 && !/^(stop|cleanup|restore)(\s|$)/.test(text)
 }
 
 /** The thread number in `/thread`'s own success reply (src/messages.ts `commandOpened`). */
@@ -150,12 +150,13 @@ export function openedNumber(text: unknown): number | null {
 
 interface CommandState {
   opens: boolean
+  changesDirectory: boolean
   n: number | null
   doneSeq: number | null
 }
 
 export interface CommandNodeData {
-  n: number
+  n: number | null
 }
 
 export const threadCommandDefinition = {
@@ -169,18 +170,21 @@ export const threadCommandDefinition = {
   },
   start: (_context: DefinitionContext<CommandState>, match: Match): CommandState => {
     if (match.event.type !== 'command/run') throw new Error('dsh-threads-command start requires command/run')
-    return { opens: opensThread(match.event.data.args), n: null, doneSeq: null }
+    const args = String(match.event.data.args ?? '').trim()
+    return { opens: opensThread(args), changesDirectory: args === 'cleanup confirm' || args === 'restore confirm', n: null, doneSeq: null }
   },
   update: (context: DefinitionContext<CommandState>, match: Match): CommandState | undefined => {
     const state = context.state
     const { event } = match
-    if (state === undefined || !state.opens || event.type !== 'command/done' || event.data.kind !== 'success') return state
+    if (state === undefined || event.type !== 'command/done' || event.data.kind !== 'success') return state
+    if (state.changesDirectory) return { ...state, doneSeq: event.seq }
+    if (!state.opens) return state
     const n = openedNumber(event.data.text)
     return n === null ? state : { ...state, n, doneSeq: event.seq }
   },
   buildViewNode: (context: DefinitionContext<CommandState>) => {
     const state = context.state
-    if (state === undefined || state.n === null || state.doneSeq === null) return null
+    if (state === undefined || state.doneSeq === null) return null
     const data: CommandNodeData = { n: state.n }
     return {
       key: context.key,

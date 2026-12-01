@@ -5,7 +5,7 @@ import { useState } from 'react'
 import { callHost } from './api.ts'
 import { ThreadGlyph } from './glyphs.tsx'
 import { ThreadsIcon } from './icons.tsx'
-import type { Translate } from './locale.ts'
+import { counted, type Translate } from './locale.ts'
 import { type ProposalView, threadsRevision, useHostValue, type UseStatus, useThreadsRevision } from './threads.ts'
 import { BranchIcon, CardHead, CloseIcon, Pill, StartIcon } from './ui.tsx'
 
@@ -67,7 +67,7 @@ export function ProposalsDock({ sessionId, useSessionStatus, t }: {
         <div className="dsht-card-foot">
           <Pill disabled={busy} onClick={() => { void act('proposals.dismiss', pending.map((p) => p.id)) }}>{t('proposals.dismiss')}</Pill>
           <Pill primary disabled={busy} onClick={() => { void act('proposals.start', pending.map((p) => p.id)) }}>
-            {t('proposals.start', { count: pending.length })}
+            {counted(t, 'proposals.start', pending.length)}
           </Pill>
         </div>
       )}

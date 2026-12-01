@@ -97,6 +97,9 @@ body,[class*="dsht-"]{
 .dsht-card{box-sizing:border-box;max-width:640px;margin:8px 0;padding:4px;border:1px solid var(--dsht-line);border-radius:14px;background:var(--dsw-alias-bg-layer-1);box-shadow:0 1px 2px rgba(0,0,0,.04);font-size:13px}
 .dsht-replies{margin-top:10px;width:fit-content;min-width:min(100%,300px)}
 .dsht-card-foot{display:flex;justify-content:flex-end;gap:6px;margin-top:2px;padding:8px 8px 6px;border-top:1px solid var(--dsht-line)}
+.dsht-git-init{position:fixed;z-index:30;inset-inline-end:16px;bottom:max(16px,env(safe-area-inset-bottom));width:min(400px,calc(100vw - 32px));margin:0;box-shadow:0 4px 24px rgba(0,0,0,.13)}
+.dsht-git-init .dsht-card-foot{flex-wrap:wrap}
+.dsht-git-body{display:grid;gap:6px;padding:4px 10px 10px;overflow-wrap:anywhere}
 .dsht-brief{padding-bottom:8px}
 .dsht-brief-text{display:block;width:100%;padding:2px 10px;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;line-height:20px;text-align:left;white-space:pre-wrap;overflow-wrap:anywhere;cursor:pointer;border-radius:8px}
 .dsht-brief-text:focus-visible{outline:2px solid var(--dsht-ring)}
@@ -171,6 +174,14 @@ body,[class*="dsht-"]{
 .dsht-menu-message{padding:6px 10px;max-width:260px;font-size:12.5px;line-height:18px}
 .dsht-proposal-error{padding:2px 10px 6px;font-size:12.5px;line-height:18px}
 .dsht-hint{font-size:12px;line-height:17px;color:var(--dsw-alias-label-tertiary)}
+.dsht-folder-browser{min-width:0;display:grid;gap:6px;padding:8px;border:1px solid var(--dsht-line);border-radius:10px}
+.dsht-folder-crumbs,.dsht-folder-actions{display:flex;flex-wrap:wrap;gap:4px;min-width:0}
+.dsht-folder-location,.dsht-folder-crumbs button,.dsht-folder-entry span{min-width:0;overflow-wrap:anywhere}
+.dsht-folder-entries{max-height:min(200px,30vh);min-height:36px;overflow-y:auto}
+.dsht-folder-entry{width:100%;display:flex;align-items:center;gap:8px;padding:6px;border:0;border-radius:6px;background:transparent;color:inherit;text-align:start;cursor:pointer}
+.dsht-folder-entry svg{flex-shrink:0}
+.dsht-folder-entry:hover,.dsht-folder-entry:focus-visible{background:var(--dsw-alias-bg-layer-2)}
+.dsht-folder-actions{justify-content:flex-end}
 .dsht-buttons{display:flex;justify-content:flex-end;gap:8px}
 .dsht-danger.dsht-danger{background:var(--dsw-alias-state-error-primary,#e5484d);color:#fff}
 .dsht-icon-button{width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-tertiary);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:background .15s var(--dsht-ease),color .15s var(--dsht-ease)}

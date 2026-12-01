@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
+import type { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
 import { type ThreadManager, ThreadError, titleFrom } from './manager.ts'
 import { msg } from './messages.ts'
 
@@ -10,14 +10,26 @@ import { msg } from './messages.ts'
  */
 export function registerThreadCommand(ctx: Context, manager: ThreadManager, packageName: string): void {
   ctx.commands.register({
-    definitionId: CommandDefinitionId(packageName),
+    // The DSH brand is a string at runtime.
+    definitionId: packageName as CommandDefinitionId,
     name: 'thread',
     // Registered once, before any browser says which language it uses: both languages.
     description: 'Open a thread / 开一个讨论串: /thread [-w] <task>; /thread stop <n>; /thread cleanup',
-    input: { hint: '[-w] <task> | stop <n> | cleanup' },
+    input: { hint: '[-w] <task> | stop <n> | cleanup | restore' },
     handler: async ({ agent, rawInput }) => {
       const m = msg()
       const input = rawInput.trim()
+      if (manager.isThread(agent.id) && (input === 'restore' || input === 'restore confirm')) {
+        const recovery = manager.directoryRecovery(agent.id)
+        if (recovery === null) return { kind: 'success', text: m.restoreDirectoryNone }
+        if (input === 'restore') return { kind: 'success', text: m.restoreDirectoryConfirm(recovery.folder) }
+        try {
+          await manager.restoreDirectory(agent.id)
+          return { kind: 'success', text: m.restoreDirectoryDone(recovery.folder) }
+        } catch (error) {
+          return { kind: 'error', text: error instanceof Error ? error.message : String(error) }
+        }
+      }
       if (!manager.isDispatcher(agent.id)) return { kind: 'error', text: m.notAProject }
       if (input === 'cleanup' || input === 'cleanup confirm') return cleanup(manager, agent.id, input === 'cleanup confirm')
       const stop = /^stop\s+#?(\d+)$/.exec(input)

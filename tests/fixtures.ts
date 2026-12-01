@@ -27,6 +27,7 @@ export function setup(overrides: Partial<Config> = {}, options: { slowWrites?: b
   let unreachableMain = false
   let subdir = ''
   const entered: string[] = []
+  const missingDirectories = new Set<string>()
   const models: string[] = []
   const removals = new Map<string, { outcome: 'removed' | 'missing' | 'dirty'; branchKept: boolean }>()
   /** Threads whose latest turn the user stopped. */
@@ -67,7 +68,12 @@ export function setup(overrides: Partial<Config> = {}, options: { slowWrites?: b
       if (notARepo) throw new WorktreeError('not a git repository')
       return { path: `/repo/.agents/worktrees/dsh-threads-${name}`, subdir, branch: `dsh-threads/${name}`, baseCommit: 'abc1234def', repositoryRoot: '/repo', removed: false }
     },
-    async enterDirectory(id, path) { entered.push(`${id}:${path}`) },
+    async enterDirectory(id, path) {
+      if (missingDirectories.has(path)) throw new Error('working directory not found')
+      entered.push(`${id}:${path}`)
+    },
+    directoryExists: (path) => !missingDirectories.has(path),
+    isRunning: (id) => agents.get(id)?.status === 'running',
     async removeWorktree(worktree: ThreadWorktree) { return removals.get(worktree.branch) ?? { outcome: 'removed', branchKept: false } },
     async applyModel(id, choice) {
       if (choice.model === 'missing') throw new Error('session/model-unavailable')
@@ -99,5 +105,5 @@ export function setup(overrides: Partial<Config> = {}, options: { slowWrites?: b
     pinned: false, instructions: '', icon: 'folder', goal: '', archived: false, notify: 'attention',
     mainModel: null, threadModel: null, createdAt: '', updatedAt: '',
   })
-  return { manager, store, main, agents, outputs, renamed, inherited, entered, removals, models, stopped, archived, failCreate: () => { failCreate = true }, notARepo: () => { notARepo = true }, unreachableMain: () => { unreachableMain = true }, subdir: (value: string) => { subdir = value } }
+  return { manager, store, main, agents, outputs, renamed, inherited, entered, missingDirectories, removals, models, stopped, archived, failCreate: () => { failCreate = true }, notARepo: () => { notARepo = true }, unreachableMain: () => { unreachableMain = true }, subdir: (value: string) => { subdir = value } }
 }

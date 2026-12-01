@@ -36,6 +36,8 @@ export interface ThreadWorktree {
   repositoryRoot: string
   /** Set by `/thread cleanup confirm` once the checkout is gone. */
   removed: boolean
+  /** The user confirmed moving this session back to its project folder. */
+  restored?: boolean
 }
 
 export interface ThreadRecord {
@@ -47,6 +49,8 @@ export interface ThreadRecord {
   title: string
   task: string
   initiation: Initiation
+  /** Links a queued proposal to an already-created thread across retries. */
+  proposalId?: string | null
   status: ThreadStatus
   /** Marked resolved by the user; a new message to the thread reopens it. */
   resolved: boolean
@@ -120,6 +124,8 @@ export interface ProposalRecord {
   threadId: string | null
   createdAt: string
   expiresAt: string
+  /** Terminal state timestamp. Legacy records use their expiration for retention. */
+  settledAt?: string | null
 }
 
 /**
@@ -143,6 +149,8 @@ export interface ProjectRecord {
   goal: string
   /** Archived projects leave the page's main list; their sessions are archived in DSH. */
   archived: boolean
+  /** Sessions hidden by this project's archive action. Null for older archives. */
+  archivedSessionIds?: string[] | null
   /** Which events raise a desktop notification. */
   notify: NotifyLevel
   /** Model for the main conversation; null follows DSH's default. */

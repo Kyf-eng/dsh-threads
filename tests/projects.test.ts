@@ -1,16 +1,21 @@
 import { beforeEach, describe, expect, it } from 'vitest'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apiHandlers } from '../src/api.ts'
 import type { ThreadManager } from '../src/manager.ts'
 import { roleOf } from '../src/roles.ts'
 import { ProjectError, type ProjectHost, Projects } from '../src/projects.ts'
 import { memoryStore, type ThreadStore } from '../src/store.ts'
+import { type Git, systemGit } from '../src/worktree.ts'
 
-function setup() {
+function setup(git?: Git) {
   const store: ThreadStore = memoryStore()
   const created: string[] = []
   const renamed: string[] = []
   const threads = new Set<string>()
   const archived = new Set<string>()
+  const restoreFailures = new Set<string>()
   const busy = new Set<string>()
   const applied: string[] = []
   const usage = new Map<string, { uncachedInputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }>()
@@ -35,7 +40,11 @@ function setup() {
       if (busy.has(sessionId)) throw new Error('workspace/session-active')
       archived.add(sessionId)
     },
-    async unarchiveSession(sessionId) { archived.delete(sessionId) },
+    isSessionArchived: (id) => archived.has(id),
+    async unarchiveSession(sessionId) {
+      if (restoreFailures.has(sessionId)) throw new Error('storage unavailable')
+      archived.delete(sessionId)
+    },
     async applyModel(sessionId, choice) {
       if (choice?.model === 'missing') throw new Error('session/model-unavailable')
       applied.push(`${sessionId}:${choice === null ? 'default' : choice.model}`)
@@ -58,11 +67,98 @@ function setup() {
     isThread: (id) => threads.has(id),
     now: () => new Date(Date.UTC(2026, 9, 23, 0, 0, clock++)).toISOString(),
     newProjectId: () => `project-${++ids}`,
+    git,
   })
   let changes = 0
   projects.onChange(() => { changes += 1 })
-  return { store, projects, created, renamed, threads, archived, busy, applied, usage, changes: () => changes }
+  return { store, projects, created, renamed, threads, archived, busy, applied, usage, restoreFailures, workspaces, changes: () => changes }
 }
+
+describe('project Git initialization', () => {
+  it('checks new projects, initializes only on confirmation and deduplicates overlapping requests', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'dsh-threads-git-'))
+    let calls = 0
+    const t = setup(async (cwd, args) => {
+      if (args[0] === 'init') calls += 1
+      return systemGit(cwd, args)
+    })
+    try {
+      await writeFile(join(folder, 'example.txt'), 'unchanged')
+      const project = await t.projects.create({ title: 'A', folder })
+      expect(project.gitState).toBe('non-git')
+      expect(await readdir(folder)).toEqual(['example.txt'])
+      const sameFolder = await t.projects.create({ title: 'B', folder })
+      await expect(Promise.all([
+        t.projects.initializeGit(project.id),
+        t.projects.initializeGit(project.id),
+        t.projects.initializeGit(sameFolder.id),
+      ])).resolves.toEqual(['no-commit', 'no-commit', 'no-commit'])
+      expect(calls).toBe(1)
+      expect(await systemGit(folder, ['status', '--porcelain'])).toBe('?? example.txt\n')
+      expect(await systemGit(folder, ['remote'])).toBe('')
+      expect((await t.projects.create({ title: 'Empty repository', folder })).gitState).toBe('no-commit')
+    } finally {
+      await rm(folder, { recursive: true, force: true })
+    }
+  })
+
+  it('treats a parent repository as managed, including when Git changed before confirmation', async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'dsh-threads-parent-'))
+    const folder = join(parent, 'nested')
+    const t = setup()
+    try {
+      await mkdir(folder)
+      const project = await t.projects.create({ title: 'A', folder })
+      expect(project.gitState).toBe('non-git')
+      await systemGit(parent, ['init', '--template='])
+      await expect(t.projects.initializeGit(project.id)).resolves.toBe('no-commit')
+      expect(await readdir(folder)).toEqual([])
+      await systemGit(parent, ['-c', 'user.email=thread@example.org', '-c', 'user.name=Thread Test', '-c', 'commit.gpgsign=false',
+        'commit', '--allow-empty', '-m', 'baseline'])
+      t.workspaces.set('converted', { id: 'converted', path: folder, sessions: ['converted-session'] })
+      expect((await t.projects.create({ title: 'Converted', fromSessionId: 'converted-session' })).gitState).toBe('repository')
+      expect((await t.projects.create({ title: 'Already a project', fromSessionId: 'converted-session' })).gitState).toBeUndefined()
+    } finally {
+      await rm(parent, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the project on an init failure and allows a retry', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'dsh-threads-retry-'))
+    let fail = true
+    const t = setup(async (cwd, args) => {
+      if (fail && args[0] === 'init') await writeFile(join(cwd, '.git'), 'invalid gitfile\n')
+      return systemGit(cwd, args)
+    })
+    try {
+      const project = await t.projects.create({ title: 'A', folder })
+      await expect(t.projects.initializeGit(project.id)).rejects.toThrow('invalid gitfile')
+      expect(t.store.project(project.id)?.folder).toBe(folder)
+      await rm(join(folder, '.git'))
+      fail = false
+      await expect(t.projects.initializeGit(project.id)).resolves.toBe('no-commit')
+    } finally {
+      await rm(folder, { recursive: true, force: true })
+    }
+  })
+
+  it('distinguishes missing Git from a missing folder and ambiguous Git metadata', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'dsh-threads-unknown-'))
+    try {
+      const noGit = setup(async () => { throw Object.assign(new Error('git missing'), { code: 'ENOENT' }) })
+      expect((await noGit.projects.create({ title: 'No Git', folder })).gitState).toBe('unavailable')
+      expect((await noGit.projects.create({ title: 'No folder', folder: join(folder, 'nonexistent') })).gitState).toBe('unknown')
+      await mkdir(join(folder, '.git'))
+      const t = setup()
+      const project = await t.projects.create({ title: 'Broken', folder })
+      expect(project.gitState).toBe('unknown')
+      await expect(t.projects.initializeGit(project.id)).rejects.toBeInstanceOf(ProjectError)
+      expect(await readdir(join(folder, '.git'))).toEqual([])
+    } finally {
+      await rm(folder, { recursive: true, force: true })
+    }
+  })
+})
 
 function threadOf(mainSessionId: string, id: string, status: 'idle' | 'running') {
   return {
@@ -125,6 +221,40 @@ describe('Projects', () => {
     await t.store.putThread(threadOf('session-main-1', 'session-t1', 'idle'))
     await t.projects.remove(project.id)
     expect(t.store.projects()).toEqual([])
+  })
+
+  it('restores project-hidden sessions on delete and keeps separately archived sessions hidden', async () => {
+    const project = await t.projects.create({ title: 'A', workspaceId: 'ws-1' })
+    const main = project.mainSessionId
+    await t.store.putThread(threadOf(main, 'project-hidden', 'idle'))
+    await t.store.putThread({ ...threadOf(main, 'plugin-archived', 'idle'), n: 2, archived: true })
+    await t.store.putThread({ ...threadOf(main, 'host-archived', 'idle'), n: 3 })
+    t.archived.add('plugin-archived')
+    t.archived.add('host-archived')
+    await t.projects.archive(project.id)
+    await t.projects.remove(project.id)
+    expect([...t.archived]).toEqual(['plugin-archived', 'host-archived'])
+    expect(t.store.project(project.id)).toBeUndefined()
+  })
+
+  it('keeps a legacy archived project when restoration fails and retries despite a missing session', async () => {
+    const project = await t.projects.create({ title: 'A', fromSessionId: 'existing' })
+    await t.store.putThread(threadOf('existing', 'missing-session', 'idle'))
+    await t.store.putThread({ ...threadOf('existing', 'restore-fails', 'idle'), n: 2 })
+    await t.store.putProject({ ...project, archived: true, archivedSessionIds: null })
+    t.archived.add('existing')
+    t.archived.add('restore-fails')
+    t.restoreFailures.add('restore-fails')
+
+    await expect(t.projects.remove(project.id)).rejects.toThrow('storage unavailable')
+    expect(t.store.project(project.id)?.archived).toBe(true)
+    t.restoreFailures.clear()
+    await t.projects.remove(project.id)
+    expect(t.archived.size).toBe(0)
+    t.threads.add('restore-fails')
+    await expect(t.projects.create({ title: 'Thread', fromSessionId: 'restore-fails' })).rejects.toBeInstanceOf(ProjectError)
+    const recreated = await t.projects.create({ title: 'Again', fromSessionId: 'existing' })
+    expect(t.projects.ofSession('restore-fails')?.id).toBe(recreated.id)
   })
 
   it('stops hiding and locking a deleted project\'s threads', async () => {

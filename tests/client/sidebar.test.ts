@@ -1,7 +1,24 @@
 import { describe, expect, it } from 'vitest'
-import { projectOnlyWorkspaces, sidebarCss, sidebarProjects } from '../../src/client/kinds.ts'
+import { projectOnlyWorkspaces, sidebarCss, sidebarProjects, waitingThreads } from '../../src/client/kinds.ts'
+import { counted, en, type Translate } from '../../src/client/locale.ts'
 
 const main = { icon: 'folder', threads: 2, running: 1, waiting: 0, threadIds: ['session-a'] }
+
+it('counts waiting threads by session, independently from the main conversation', () => {
+  const project = { ...main, waiting: 1, waitingThreadIds: ['session-a'], threadIds: ['session-a', 'session-b'] }
+  expect(waitingThreads(main, new Map([['main', 'approval']]))).toBe(0)
+  expect(waitingThreads(project, new Map([['main', 'approval'], ['session-a', 'question'], ['session-b', 'approval']]))).toBe(2)
+})
+
+it('uses singular labels for exactly one thread, file, or reply', () => {
+  const t: Translate = (key, args) => en[key].replace('{count}', String(args?.count))
+  expect(counted(t, 'card.threads', 1)).toBe('1 thread')
+  expect(counted(t, 'card.threads', 0)).toBe('0 threads')
+  expect(counted(t, 'list.files', 1)).toBe('1 file changed')
+  expect(counted(t, 'card.replies', 2)).toBe('2 replies')
+  expect(counted(t, 'proposals.start', 1)).toBe('Start 1 thread')
+  expect(counted(t, 'badge.waiting', 1)).toBe('1 thread waiting for you')
+})
 
 describe('sidebarCss', () => {
   it('hides thread and main conversation rows, and project-only workspaces with their "show more" row', () => {

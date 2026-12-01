@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { pickerUnavailable } from '../../src/client/picker.ts'
+import { describe, expect, it, vi } from 'vitest'
+import { type DirectoryListing, pickerUnavailable, requestDirectory } from '../../src/client/picker.ts'
 
 describe('pickerUnavailable', () => {
   it('recognises DSH\'s typed error by its code', () => {
@@ -18,5 +18,27 @@ describe('pickerUnavailable', () => {
     expect(pickerUnavailable(Object.assign(new Error('cannot read /root'), { code: 'directory-picker/unreadable' }))).toBe(false)
     expect(pickerUnavailable(null)).toBe(false)
     expect(pickerUnavailable(undefined)).toBe(false)
+  })
+})
+
+describe('directory browsing', () => {
+  it('ignores a response from an older path and reports a permission error on the latest path', async () => {
+    const pending = new Map<string | undefined, { signal?: AbortSignal; resolve: (value: DirectoryListing) => void; reject: (reason: unknown) => void }>()
+    const list = (path?: string, signal?: AbortSignal) => new Promise<DirectoryListing>((resolve, reject) => {
+      pending.set(path, { signal, resolve, reject })
+    })
+    const received = vi.fn()
+    const error = vi.fn()
+    const retire = requestDirectory(list, '/slow', received, error)
+    await Promise.resolve()
+    retire()
+    requestDirectory(list, '/restricted', received, error)
+    await Promise.resolve()
+    expect(pending.get('/slow')?.signal?.aborted).toBe(true)
+    const denial = new Error('permission denied')
+    pending.get('/restricted')?.reject(denial)
+    pending.get('/slow')?.resolve({ path: '/slow', home: '/', entries: [], crumbs: [], truncated: false })
+    await vi.waitFor(() => expect(error).toHaveBeenCalledExactlyOnceWith(denial))
+    expect(received).not.toHaveBeenCalled()
   })
 })

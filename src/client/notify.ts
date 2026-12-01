@@ -58,6 +58,13 @@ function message(target: NotifyTarget, t: Translate, asking?: AskKind): { title:
 
 const inBackground = () => typeof document === 'undefined' || document.visibilityState !== 'visible' || !document.hasFocus()
 
+/** Called in the user's notification menu gesture, before any asynchronous save. */
+export function requestNotificationPermission(level: NotifyLevel): void {
+  if (level !== 'none' && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+    void Notification.requestPermission().catch(() => {})
+  }
+}
+
 export function startNotifications(deps: {
   status: StatusSource | undefined
   openSession: (sessionId: string) => void
@@ -79,12 +86,10 @@ export function startNotifications(deps: {
     const ids = [...new Set([...finished, ...asks.keys()])]
     finished = new Set()
     started = new Map()
-    if (ids.length === 0 || !inBackground()) return
+    if (ids.length === 0 || Notification.permission !== 'granted' || !inBackground()) return
     const targets = await callHost<NotifyTarget[]>('notifications.describe', { ids }).catch(() => [])
     const wanted = targets.filter((target) => wantsNotification(target.level, target.kind, target.waiting || asks.has(target.sessionId)))
-    if (disposed || wanted.length === 0) return
-    if (Notification.permission === 'default') await Notification.requestPermission().catch(() => 'denied')
-    if (Notification.permission !== 'granted') return
+    if (disposed || Notification.permission !== 'granted' || !inBackground()) return
     for (const target of wanted) {
       const { title, body } = message(target, deps.t, asks.get(target.sessionId))
       // One notification per session: a newer one replaces it.

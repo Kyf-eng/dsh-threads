@@ -16,3 +16,27 @@ export function pickerUnavailable(failure: unknown): boolean {
   const message = failure instanceof Error ? failure.message : String(failure)
   return /directory-picker\/unavailable|needs the native capability/i.test(message)
 }
+
+// The browse response from DSH's client workspace service.
+export interface DirectoryListing {
+  path: string
+  home: string
+  crumbs: readonly { path: string; name: string }[]
+  entries: readonly { path: string; name: string; hidden: boolean }[]
+  truncated: boolean
+}
+
+export type ListDirectory = (path?: string, signal?: AbortSignal) => Promise<DirectoryListing>
+
+/** Retire a request even when the remote service resolves after cancellation. */
+export function requestDirectory(
+  list: ListDirectory, path: string | undefined,
+  onListing: (listing: DirectoryListing) => void, onError: (error: unknown) => void,
+): () => void {
+  const request = new AbortController()
+  Promise.resolve().then(() => list(path, request.signal)).then(
+    (listing) => { if (!request.signal.aborted) onListing(listing) },
+    (error: unknown) => { if (!request.signal.aborted) onError(error) },
+  )
+  return () => request.abort()
+}

@@ -78,7 +78,7 @@ export function composeNote(
   // Also under the header: the main conversation has usually been told about this thread once already.
   if (options.late === true) lines.push(m.noteLate)
   // Right under the header so truncation never drops it.
-  if (thread.worktree != null) lines.push(m.noteBranch(thread.worktree.branch))
+  if (thread.worktree != null && !thread.worktree.removed && !thread.worktree.restored) lines.push(m.noteBranch(thread.worktree.branch))
   // Also near the top: without it a change the user asked for in the thread reads as the thread's own idea.
   const said = (thread.userMessages ?? []).map((text) => m.quote(truncate(plainLine(text), USER_WORDS_MAX))).join(' ')
   if (said.length > 0) lines.push(thread.round === 'user' ? m.noteUserRound(said) : m.noteUserSaid(said))

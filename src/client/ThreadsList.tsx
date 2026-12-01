@@ -3,7 +3,7 @@ import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useState } from 'react'
 import { type GlyphState, glyphState, ThreadGlyph } from './glyphs.tsx'
 import { SearchIcon, ThreadsIcon } from './icons.tsx'
-import { type MessageKey, relativeTime, type Translate } from './locale.ts'
+import { counted, type MessageKey, relativeTime, type Translate } from './locale.ts'
 import { type AskKind, groupThreads, type Live, type SessionRole, type ThreadView, useHostValue, useLive, type UseStatus, useThreadsRevision } from './threads.ts'
 import { BranchChip, ChevronIcon, FileIcon, Pill } from './ui.tsx'
 
@@ -116,7 +116,7 @@ function ThreadRow({ thread, state, asking, t, onOpen }: { thread: ThreadView; s
         {files.length === 0 && branch === undefined ? null : (
           <div className="dsht-row-chips">
             {files.length === 0 ? null : (
-              <span className="dsht-chip dsht-count" title={files.join('\n')} aria-label={t('list.files', { count: files.length })}>
+              <span className="dsht-chip dsht-count" title={files.join('\n')} aria-label={counted(t, 'list.files', files.length)}>
                 <FileIcon kind="doc" />{files.length}
               </span>
             )}

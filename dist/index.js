@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { isAbsolute, join } from "node:path";
-import { CommandDefinitionId } from "@deepseek-ai/dsh-commands/brand";
+import { dirname, isAbsolute, join } from "node:path";
+import { constants, existsSync, statSync } from "node:fs";
+import { access, lstat, mkdir, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import z$1 from "@deepseek-ai/schemastery";
 import { boundContextSummary, createUserMessage } from "@deepseek-ai/dsh-llm";
@@ -47,6 +46,12 @@ const zh = {
 	reportFromThreadsOnly: "只有讨论串会话能调用 thread_report。",
 	reportAfterStop: "没有记录这份回报：用户已经停止了这个讨论串，主对话那边它保持“已停止”。不要继续这项任务，也不要再调用工具；用一两句话结束回复，等用户在这里发话或主对话追加指令。",
 	cleanupFailed: (n, reason) => `#${n}：删除失败（${reason}）`,
+	restoreDirectoryBusy: "请等讨论串或 worktree 清理结束后再恢复目录。",
+	restoreDirectoryFirst: (n, folder) => `讨论串 #${n} 的 worktree 已不可用。请让用户在该讨论串确认切回项目目录 ${folder}，再重试发送。`,
+	restoreDirectoryFailed: (folder, reason) => `无法切回项目目录 ${folder}：${reason}。可以重试。`,
+	restoreDirectoryConfirm: (folder) => `worktree 已不可用。运行 /thread restore confirm 确认切回 ${folder}，然后重新发送消息。`,
+	restoreDirectoryDone: (folder) => `已切回 ${folder}。现在可以重新发送消息。`,
+	restoreDirectoryNone: "当前讨论串无需恢复工作目录。",
 	cleanupDirty: (n, path) => `#${n}：${path} 里有没提交的改动，没删；先提交或丢弃。`,
 	cleanupRemoved: (n, branch, kept) => `#${n}：已删除 worktree，${kept ? `分支 ${branch} 还有没合并的提交，保留` : `分支 ${branch} 已合并，一并删除`}。`,
 	noSuchThread: (n) => `没有讨论串 #${n}。`,
@@ -100,6 +105,8 @@ const zh = {
 	modelRefused: (reason) => `主对话没法换成这个模型：${reason}`,
 	archiveWhileRunning: "还有讨论串在运行，等它们结束再归档。",
 	mainBusy: (reason) => `主对话现在没法归档（可能还在运行）：${reason}`,
+	gitInitFailed: (folder, reason) => `无法在 ${folder} 初始化 Git 仓库：${reason}。`,
+	restoreSessionFailed: (id, reason) => `无法恢复会话 ${id}：${reason}。项目仍保留，可以重试。`,
 	deleteWhileRunning: "还有讨论串在运行，等它们结束再删除。",
 	badRequest: (issues) => `请求参数不对：${issues.join("；")}`,
 	usage: "用法：/thread <任务>；/thread -w <任务> 在独立 worktree 里做；/thread stop <n> 停止讨论串 #n；/thread cleanup 清理做完的 worktree。",
@@ -145,7 +152,7 @@ const en = {
 	noticeReminder: "report reminder",
 	noNestedThreads: "A thread cannot open threads; put what you need in the decisions of thread_report and let the main conversation decide.",
 	emptyTask: "task is empty: write a complete brief.",
-	runningLimit: (running, max) => `${running} threads are already running (limit ${max}). Open this one after a thread reports, or do the work in the main conversation.`,
+	runningLimit: (running, max) => `${running} ${running === 1 ? "thread is" : "threads are"} already running (limit ${max}). Open this one after a thread reports, or do the work in the main conversation.`,
 	noPreset: (reason) => `Thread not opened: it could not keep the main conversation's permission mode (${reason}).`,
 	noWorktree: (reason) => `Could not give the thread a worktree: ${reason}`,
 	emptyMessage: "message is empty.",
@@ -164,6 +171,12 @@ const en = {
 	reportFromThreadsOnly: "Only thread sessions can call thread_report.",
 	reportAfterStop: "This report was not recorded: the user stopped this thread, and it stays \"stopped\" for the main conversation. Do not continue the task and call no more tools; end your reply in a sentence or two and wait for the user to write here or for a follow-up from the main conversation.",
 	cleanupFailed: (n, reason) => `#${n}: removal failed (${reason})`,
+	restoreDirectoryBusy: "Wait for the thread or worktree cleanup to finish before restoring the directory.",
+	restoreDirectoryFirst: (n, folder) => `The worktree for thread #${n} is unavailable. Ask the user to confirm switching back to ${folder} in that thread, then retry sending.`,
+	restoreDirectoryFailed: (folder, reason) => `Could not switch back to the project folder ${folder}: ${reason}. You can retry.`,
+	restoreDirectoryConfirm: (folder) => `The worktree is unavailable. Run /thread restore confirm to switch back to ${folder}, then resend your message.`,
+	restoreDirectoryDone: (folder) => `Switched back to ${folder}. You can resend your message now.`,
+	restoreDirectoryNone: "This thread does not need to restore its working directory.",
 	cleanupDirty: (n, path) => `#${n}: ${path} has uncommitted changes, so it was kept; commit or discard them first.`,
 	cleanupRemoved: (n, branch, kept) => `#${n}: worktree removed; ${kept ? `branch ${branch} has unmerged commits and was kept` : `branch ${branch} was merged and was deleted too`}.`,
 	noSuchThread: (n) => `No thread #${n}.`,
@@ -193,7 +206,7 @@ const en = {
 	noteFallback: (text) => `(The thread did not call thread_report; this is its last reply) ${text}`,
 	noteNothing: "(The thread ended without a report or a reply; the user can open the thread to look.)",
 	noteDetails: (n) => `Details: thread_status { n: ${n} }, or have the user open the thread in the sidebar.`,
-	reportsSummary: (count) => `${count} thread reports`,
+	reportsSummary: (count) => `${count} thread ${count === 1 ? "report" : "reports"}`,
 	notARepository: (folder) => `The project folder ${folder} is not a git repository, so it cannot have a worktree. Open the thread without a worktree, or ask the user to initialize the repository first.`,
 	gitMissing: "git was not found: there is no git command on DeepSeek Harness's PATH, so the thread cannot have a worktree. Ask the user to install Git (Git for Windows on Windows), then quit DeepSeek Harness completely and reopen it; or open the thread without a worktree.",
 	gitFailed: (folder, detail) => `git failed in the project folder ${folder}, so the thread cannot have a worktree. git said: ${detail}. Open the thread without a worktree, or ask the user to sort out this git error first.`,
@@ -217,6 +230,8 @@ const en = {
 	modelRefused: (reason) => `The main conversation cannot use this model: ${reason}`,
 	archiveWhileRunning: "Threads are still running; archive the project once they finish.",
 	mainBusy: (reason) => `The main conversation cannot be archived now (it may still be running): ${reason}`,
+	gitInitFailed: (folder, reason) => `Could not initialize Git in ${folder}: ${reason}.`,
+	restoreSessionFailed: (id, reason) => `Could not restore session ${id}: ${reason}. The project is still saved. You can retry.`,
 	deleteWhileRunning: "Threads are still running; delete the project once they finish.",
 	badRequest: (issues) => `Invalid request: ${issues.join("; ")}`,
 	usage: "Usage: /thread <task>; /thread -w <task> to work in its own worktree; /thread stop <n> to stop thread #n; /thread cleanup to remove finished worktrees.",
@@ -269,6 +284,95 @@ function msg() {
 function inEveryLanguage(key) {
 	return [zh[key], en[key]];
 }
+// src/project-git.ts
+const codeOf = (error) => error?.code;
+const detailOf = (error) => {
+	return error?.stderr?.trim() || (error instanceof Error ? error.message : String(error));
+};
+async function inspectDirectory(path) {
+	const folder = await realpath(path);
+	if (!(await stat(folder)).isDirectory()) throw new Error(folder);
+	await access(folder, constants.R_OK | constants.X_OK);
+	return folder;
+}
+/** A failed Git discovery can also mean a stale gitfile or a broken .git directory. */
+async function hasGitMarker(folder) {
+	for (let current = folder;; current = dirname(current)) {
+		await access(current, constants.X_OK);
+		try {
+			const marker = join(current, ".git");
+			const info = await lstat(marker);
+			if (current === folder || !info.isDirectory() || (await readdir(marker)).length > 0) return true;
+		} catch (error) {
+			if (codeOf(error) !== "ENOENT") throw error;
+		}
+		if (current === dirname(current)) return false;
+	}
+}
+async function inspectProjectGit(git, path) {
+	try {
+		const folder = await inspectDirectory(path);
+		try {
+			const inside = (await git(folder, ["rev-parse", "--is-inside-work-tree"])).trim();
+			if (inside !== "true" && inside !== "false") return {
+				state: "unknown",
+				reason: inside
+			};
+		} catch (error) {
+			if (codeOf(error) === "ENOENT") {
+				await inspectDirectory(path);
+				return {
+					state: "unavailable",
+					reason: detailOf(error)
+				};
+			}
+			if (codeOf(error) === 128 && /^fatal: not a git repository\b/m.test(detailOf(error)) && !await hasGitMarker(folder)) return { state: "non-git" };
+			return {
+				state: "unknown",
+				reason: detailOf(error)
+			};
+		}
+		try {
+			await git(folder, [
+				"rev-parse",
+				"--verify",
+				"--quiet",
+				"HEAD^{commit}"
+			]);
+			return { state: "repository" };
+		} catch (error) {
+			if (codeOf(error) !== 1) return {
+				state: "unknown",
+				reason: detailOf(error)
+			};
+		}
+		const ref = (await git(folder, [
+			"symbolic-ref",
+			"--quiet",
+			"HEAD"
+		])).trim();
+		try {
+			await git(folder, [
+				"show-ref",
+				"--verify",
+				"--quiet",
+				ref
+			]);
+		} catch (error) {
+			if (codeOf(error) === 1) return { state: "no-commit" };
+			throw error;
+		}
+		return {
+			state: "unknown",
+			reason: ref
+		};
+	} catch (error) {
+		return {
+			state: "unknown",
+			reason: detailOf(error)
+		};
+	}
+}
 // src/report.ts
 const ELLIPSIS = "…";
 /** Longest quote of one user message in a report. */
@@ -319,7 +423,7 @@ function composeNote(thread, report, fallbackText, maxChars, options = {}) {
 	const lines = [m.noteHeader(thread.n, thread.title, status)];
 	if (options.stopped === true) lines.push(m.noteStopped);
 	if (options.late === true) lines.push(m.noteLate);
-	if (thread.worktree != null) lines.push(m.noteBranch(thread.worktree.branch));
+	if (thread.worktree != null && !thread.worktree.removed && !thread.worktree.restored) lines.push(m.noteBranch(thread.worktree.branch));
 	const said = (thread.userMessages ?? []).map((text) => m.quote(truncate(plainLine(text), USER_WORDS_MAX))).join(" ");
 	if (said.length > 0) lines.push(thread.round === "user" ? m.noteUserRound(said) : m.noteUserSaid(said));
 	if (report !== null) {
@@ -331,507 +435,58 @@ function composeNote(thread, report, fallbackText, maxChars, options = {}) {
 	lines.push(m.noteDetails(thread.n));
 	return truncate(lines.join("\n"), maxChars);
 }
-// src/projects.ts
-const TITLE_MAX$1 = 60;
-const INSTRUCTIONS_MAX = 4e3;
-const GOAL_MAX = 8e3;
-const ICON_MAX = 40;
-/** A full path in this system's own form, for the "write the full path" hint. */
-const FOLDER_EXAMPLE = process.platform === "win32" ? "C:\\Users\\me\\code\\app" : process.platform === "darwin" ? "/Users/me/code/app" : "/home/me/code/app";
-/** A refusal shown to the user as-is (not a bug). */
-var ProjectError = class extends Error {};
-function cleanTitle(title) {
-	const value = truncate(title.trim(), TITLE_MAX$1);
-	if (value.length === 0) throw new ProjectError(msg().emptyProjectTitle);
-	return value;
+// src/store.ts
+function byCreated(a, b) {
+	return a.createdAt.localeCompare(b.createdAt);
 }
-function cleanInstructions(instructions) {
-	return truncate((instructions ?? "").trim(), INSTRUCTIONS_MAX);
-}
-const sameModel = (a, b) => a?.provider === b?.provider && a?.model === b?.model && a?.reasoningEffort === b?.reasoningEffort;
-var Projects = class {
-	deps;
-	listeners = /* @__PURE__ */ new Set();
-	constructor(deps) {
-		this.deps = deps;
-	}
-	/** Called after any change, so per-session tools can follow the new project roles. */
-	onChange(listener) {
-		this.listeners.add(listener);
-		return () => {
-			this.listeners.delete(listener);
-		};
-	}
-	changed() {
-		for (const listener of this.listeners) listener();
-	}
-	ofMain(sessionId) {
-		return this.deps.store.projectOfMain(sessionId);
-	}
-	/** The project a session belongs to: as its main conversation, or as one of its threads. */
-	ofSession(sessionId) {
-		const main = this.deps.store.thread(sessionId)?.mainSessionId ?? sessionId;
-		return this.deps.store.projectOfMain(main);
-	}
-	list() {
-		const { store } = this.deps;
-		return store.projects().map((project) => {
-			const threads = store.threadsOf(project.mainSessionId);
-			const lastActivity = threads.reduce((latest, t) => t.updatedAt > latest ? t.updatedAt : latest, project.updatedAt);
-			return {
-				...project,
-				threads: threads.filter((t) => !t.archived).length,
-				running: threads.filter((t) => t.status === "starting" || t.status === "running").length,
-				lastActivity
-			};
-		});
-	}
-	async create(input) {
-		const { store, host, now } = this.deps;
-		const title = cleanTitle(input.title);
-		let workspace;
-		let mainSessionId;
-		if (input.fromSessionId !== void 0) {
-			const existing = store.projectOfMain(input.fromSessionId);
-			if (existing !== void 0) return existing;
-			if (this.deps.isThread(input.fromSessionId)) throw new ProjectError(msg().threadNotProject);
-			workspace = host.workspaceOf(input.fromSessionId);
-			if (workspace === void 0) throw new ProjectError(msg().notInWorkspace);
-			mainSessionId = input.fromSessionId;
-		} else {
-			const folder = input.folder?.trim();
-			if (folder !== void 0 && folder.length > 0) {
-				if (!isAbsolute(folder)) throw new ProjectError(msg().absoluteFolder(FOLDER_EXAMPLE));
-				try {
-					workspace = await host.ensureWorkspace(folder, title);
-				} catch (error) {
-					throw new ProjectError(msg().badFolder(error instanceof Error ? error.message : String(error)));
-				}
-			} else {
-				if (input.workspaceId === void 0) throw new ProjectError(msg().pickFolder);
-				workspace = host.workspace(input.workspaceId);
-				if (workspace === void 0) throw new ProjectError(msg().workspaceNotFound);
-			}
-			mainSessionId = await host.createMainSession(workspace.id, title);
-		}
-		const at = now();
-		const project = {
-			id: this.deps.newProjectId(),
-			title,
-			workspaceId: workspace.id,
-			folder: workspace.path,
-			mainSessionId,
-			pinned: false,
-			instructions: cleanInstructions(input.instructions),
-			icon: "folder",
-			goal: "",
-			archived: false,
-			notify: "attention",
-			mainModel: null,
-			threadModel: null,
-			createdAt: at,
-			updatedAt: at
-		};
-		await store.putProject(project);
-		this.changed();
-		return project;
-	}
-	require(id) {
-		const project = this.deps.store.project(id);
-		if (project === void 0) throw new ProjectError(msg().projectNotFound);
-		return project;
-	}
-	async update(id, patch) {
-		const project = this.require(id);
-		if (patch.mainModel !== void 0 && !sameModel(patch.mainModel, project.mainModel)) try {
-			await this.deps.host.applyModel(project.mainSessionId, patch.mainModel);
-		} catch (error) {
-			throw new ProjectError(msg().modelRefused(error instanceof Error ? error.message : String(error)));
-		}
-		const next = {
-			...project,
-			...patch.title === void 0 ? {} : { title: cleanTitle(patch.title) },
-			...patch.instructions === void 0 ? {} : { instructions: cleanInstructions(patch.instructions) },
-			...patch.icon === void 0 ? {} : { icon: truncate(patch.icon.trim(), ICON_MAX) || "folder" },
-			...patch.goal === void 0 ? {} : { goal: truncate(patch.goal.trim(), GOAL_MAX) },
-			...patch.notify === void 0 ? {} : { notify: patch.notify },
-			...patch.mainModel === void 0 ? {} : { mainModel: patch.mainModel },
-			...patch.threadModel === void 0 ? {} : { threadModel: patch.threadModel },
-			updatedAt: this.deps.now()
-		};
-		await this.deps.store.putProject(next);
-		if (patch.title !== void 0 && next.title !== project.title) try {
-			this.deps.host.rename(next.mainSessionId, next.title);
-		} catch {}
-		this.changed();
-		return next;
-	}
-	async setPinned(id, pinned) {
-		const next = {
-			...this.require(id),
-			pinned,
-			updatedAt: this.deps.now()
-		};
-		await this.deps.store.putProject(next);
-		this.changed();
-		return next;
-	}
-	/**
-	* Archive the project with its main conversation and threads (DSH archives the sessions: they
-	* leave the sidebar and cannot run; nothing is deleted). Refused while a thread is running.
-	*/
-	async archive(id) {
-		const project = this.require(id);
-		const threads = this.deps.store.threadsOf(project.mainSessionId);
-		if (threads.some((t) => t.status === "running" || t.status === "starting")) throw new ProjectError(msg().archiveWhileRunning);
-		try {
-			await this.deps.host.archiveSession(project.mainSessionId);
-		} catch (error) {
-			throw new ProjectError(msg().mainBusy(error instanceof Error ? error.message : String(error)));
-		}
-		for (const thread of threads) await this.deps.host.archiveSession(thread.id).catch(() => {});
-		const next = {
-			...project,
-			archived: true,
-			pinned: false,
-			updatedAt: this.deps.now()
-		};
-		await this.deps.store.putProject(next);
-		this.changed();
-		return next;
-	}
-	async unarchive(id) {
-		const project = this.require(id);
-		const threads = this.deps.store.threadsOf(project.mainSessionId).filter((t) => !t.archived);
-		for (const sessionId of [project.mainSessionId, ...threads.map((t) => t.id)]) await this.deps.host.unarchiveSession(sessionId).catch(() => {});
-		const next = {
-			...project,
-			archived: false,
-			updatedAt: this.deps.now()
-		};
-		await this.deps.store.putProject(next);
-		this.changed();
-		return next;
-	}
-	/** Token usage of the main conversation and every thread ("使用情况" in the settings). */
-	async usage(id) {
-		const project = this.require(id);
-		const sessions = [{
-			sessionId: project.mainSessionId,
-			kind: "main",
-			n: null,
-			title: project.title
-		}, ...this.deps.store.threadsOf(project.mainSessionId).map((t) => ({
-			sessionId: t.id,
-			kind: "thread",
-			n: t.n,
-			title: t.title
-		}))];
-		const rows = [];
-		for (const session of sessions) {
-			const buckets = await this.deps.host.sessionUsage(session.sessionId).catch(() => null);
-			const input = buckets === null ? 0 : buckets.uncachedInputTokens + buckets.cacheReadTokens + buckets.cacheWriteTokens;
-			rows.push({
-				...session,
-				input,
-				output: buckets?.outputTokens ?? 0
-			});
-		}
-		const [main, ...threads] = rows;
-		threads.sort((a, b) => b.input + b.output - (a.input + a.output));
-		const ordered = main === void 0 ? threads : [main, ...threads];
-		return {
-			total: {
-				input: ordered.reduce((sum, row) => sum + row.input, 0),
-				output: ordered.reduce((sum, row) => sum + row.output, 0)
-			},
-			rows: ordered
-		};
-	}
-	/** Forget the project. Its main conversation and threads stay as ordinary sessions. Refused while a thread is running. */
-	async remove(id) {
-		const project = this.require(id);
-		if (this.deps.store.threadsOf(project.mainSessionId).some((t) => t.status === "running" || t.status === "starting")) throw new ProjectError(msg().deleteWhileRunning);
-		await this.deps.store.removeProject(id);
-		this.changed();
-	}
-};
-// src/api.ts
-const createInput = z.object({
-	title: z.string(),
-	workspaceId: z.string().optional(),
-	folder: z.string().optional(),
-	fromSessionId: z.string().optional(),
-	instructions: z.string().optional()
-});
-const modelInput = z.object({
-	provider: z.string(),
-	model: z.string(),
-	reasoningEffort: z.string().optional()
-});
-const updateInput = z.object({
-	id: z.string(),
-	title: z.string().optional(),
-	instructions: z.string().optional(),
-	icon: z.string().optional(),
-	goal: z.string().optional(),
-	notify: z.enum([
-		"all",
-		"attention",
-		"waiting",
-		"none"
-	]).optional(),
-	mainModel: modelInput.nullable().optional(),
-	threadModel: modelInput.nullable().optional()
-});
-const pinInput = z.object({
-	id: z.string(),
-	pinned: z.boolean()
-});
-const idInput = z.object({ id: z.string() });
-const mainInput = z.object({ mainSessionId: z.string() });
-const proposalsInput = z.object({
-	mainSessionId: z.string(),
-	ids: z.array(z.string())
-});
-const sessionsInput = z.object({ ids: z.array(z.string()).max(50) });
-const NOTIFY_TEXT_MAX = 160;
-/** Describe one session for a notification; null when it belongs to no (active) project. */
-function notifyTarget(id, deps) {
-	const thread = deps.thread(id);
-	const project = deps.projectOfMain(thread?.mainSessionId ?? id);
-	if (project === void 0 || project.archived) return null;
-	const clip = (text) => truncate(plainLine(text ?? ""), NOTIFY_TEXT_MAX);
-	if (thread === void 0) return {
-		sessionId: id,
-		kind: "main",
-		mainSessionId: id,
-		projectTitle: project.title,
-		level: project.notify,
-		waiting: false,
-		n: null,
-		title: null,
-		status: null,
-		text: clip(deps.lastReply(id))
-	};
-	const report = thread.lastReport;
-	const waiting = isWaiting(thread);
-	return {
-		sessionId: id,
-		kind: "thread",
-		mainSessionId: thread.mainSessionId,
-		projectTitle: project.title,
-		level: project.notify,
-		waiting,
-		n: thread.n,
-		title: thread.title,
-		status: thread.stopped ? "stopped" : report?.status ?? "no-report",
-		text: clip(waiting ? report?.decisions[0] ?? report?.summary : thread.stopped ? deps.lastReply(id) : report?.summary ?? deps.lastReply(id))
-	};
-}
-function summarize(thread) {
-	const { id, mainSessionId, n, title, status, resolved, archived, initiation, lastReport, stopped, error, createdAt, updatedAt } = thread;
+function emptyMain(id) {
 	return {
 		id,
-		mainSessionId,
-		n,
-		title,
-		status,
-		resolved,
-		archived,
-		initiation,
-		lastReport,
-		stopped,
-		error,
-		worktree: thread.worktree === null ? null : {
-			branch: thread.worktree.branch,
-			path: thread.worktree.path,
-			removed: thread.worktree.removed
-		},
-		createdAt,
-		updatedAt
+		autoWakeStreak: 0,
+		pendingNotes: []
 	};
 }
-/** A thread that stopped to ask the user something (Claude's raised hand). One the user stopped no longer asks. */
-function isWaiting(thread) {
-	const status = thread.lastReport?.status;
-	return !thread.resolved && !thread.archived && !thread.stopped && thread.status === "idle" && (status === "needs_decision" || status === "blocked");
+function byNumber(a, b) {
+	return a.n - b.n;
 }
-function parse(schema, payload) {
-	const result = schema.safeParse(payload);
-	if (!result.success) throw new ProjectError(msg().badRequest(result.error.issues.map((issue) => issue.message)));
-	return result.data;
-}
-function apiHandlers(deps) {
-	const { projects, manager, threadsOf, plugin } = deps;
-	const projectThreads = () => deps.threads().filter((t) => projects.ofMain(t.mainSessionId) !== void 0);
-	const requireThread = (id) => {
-		const thread = deps.thread(id);
-		if (thread === void 0) throw new ProjectError(msg().threadNotFound);
-		return thread;
-	};
-	return {
-		ping: () => ({
-			ok: true,
-			plugin
-		}),
-		"projects.list": () => projects.list(),
-		"projects.create": (payload) => projects.create(parse(createInput, payload)),
-		"projects.update": (payload) => {
-			const { id, ...patch } = parse(updateInput, payload);
-			return projects.update(id, patch);
-		},
-		"projects.pin": (payload) => {
-			const { id, pinned } = parse(pinInput, payload);
-			return projects.setPinned(id, pinned);
-		},
-		"projects.archive": (payload) => projects.archive(parse(idInput, payload).id),
-		"projects.usage": (payload) => projects.usage(parse(idInput, payload).id),
-		/** DSH's model catalog (providers, models, reasoning efforts, the default) for the model menus. */
-		"models.catalog": () => deps.modelCatalog(),
-		/** Sessions that just stopped running, as far as they belong to projects (notifications). */
-		"notifications.describe": (payload) => parse(sessionsInput, payload).ids.flatMap((id) => {
-			const target = notifyTarget(id, {
-				thread: deps.thread,
-				projectOfMain: (main) => projects.ofMain(main),
-				lastReply: deps.lastReply
-			});
-			return target === null ? [] : [target];
-		}),
-		"projects.unarchive": (payload) => projects.unarchive(parse(idInput, payload).id),
-		"projects.remove": async (payload) => {
-			await projects.remove(parse(idInput, payload).id);
-			return { ok: true };
-		},
-		/** Which project (if any) a session belongs to, and whether it is a thread. */
-		"sessions.role": (payload) => {
-			const { id } = parse(idInput, payload);
-			return {
-				project: projects.ofSession(id) ?? null,
-				thread: manager.isThread(id)
-			};
-		},
-		"threads.list": (payload) => threadsOf(parse(mainInput, payload).mainSessionId).map(summarize),
-		/** One thread for the thread pane header, with its project's title. */
-		"threads.get": (payload) => {
-			const thread = requireThread(parse(idInput, payload).id);
-			return {
-				...summarize(thread),
-				projectTitle: projects.ofMain(thread.mainSessionId)?.title ?? null
-			};
-		},
-		"threads.resolve": async (payload) => summarize(await manager.setResolved(parse(idInput, payload).id, true)),
-		"threads.reopen": async (payload) => summarize(await manager.setResolved(parse(idInput, payload).id, false)),
-		"threads.stop": async (payload) => summarize(await manager.stop(parse(idInput, payload).id)),
-		"threads.archive": async (payload) => summarize(await manager.setArchived(parse(idInput, payload).id, true)),
-		"threads.unarchive": async (payload) => summarize(await manager.setArchived(parse(idInput, payload).id, false)),
-		/** Ids of every resolved thread; the client locks their composers. */
-		"threads.resolved": () => projectThreads().filter((t) => t.resolved).map((t) => t.id),
-		/** Which sessions are threads and which are project main conversations (sidebar row badges). */
-		/**
-		* Thread ids (hidden from the sidebar) and, per project main conversation, how many threads
-		* it has, how many run and how many wait on the user (its row shows ↳N and a state mark).
-		*/
-		"sessions.kinds": () => ({
-			threads: projectThreads().map((t) => t.id),
-			mains: projects.list().map((p) => {
-				const threads = threadsOf(p.mainSessionId);
-				return {
-					id: p.mainSessionId,
-					icon: p.icon,
-					threads: threads.filter((t) => !t.archived).length,
-					running: threads.filter((t) => t.status === "running" || t.status === "starting").length,
-					waiting: threads.filter(isWaiting).length,
-					threadIds: threads.filter((t) => !t.archived).map((t) => t.id)
-				};
-			})
-		}),
-		"proposals.list": (payload) => manager.proposals(parse(mainInput, payload).mainSessionId),
-		"proposals.start": (payload) => {
-			const { mainSessionId, ids } = parse(proposalsInput, payload);
-			return manager.startProposals(mainSessionId, ids);
-		},
-		"proposals.dismiss": async (payload) => {
-			const { mainSessionId, ids } = parse(proposalsInput, payload);
-			await manager.dismissProposals(mainSessionId, ids);
-			return { ok: true };
-		}
-	};
-}
-// src/delivery.ts
-/** What to do with pending loud notes right now. */
-function decideDelivery(input) {
-	if (input.mainStatus === "running") return "hold";
-	if (input.runningThreads > 0) return "hold";
-	if (input.autoWakeStreak >= input.maxAutoWakes) return "quiet";
-	return "wake";
-}
-/**
-* Deliver what can be delivered now and return the updated record (pure; the caller
-* persists it). Quiet notes are always injected; loud notes follow `decideDelivery`.
-*/
-function flushNotes(record, agent, runningThreads, maxAutoWakes) {
-	if (record.pendingNotes.length === 0) return {
-		record,
-		woke: false
-	};
-	const quiet = record.pendingNotes.filter((note) => note.quiet);
-	const loud = record.pendingNotes.filter((note) => !note.quiet);
-	if (quiet.length > 0) agent.inject(join$1(quiet), summaryOf(quiet), metaOf(quiet, false));
-	let remaining = [];
-	let streak = record.autoWakeStreak;
-	let woke = false;
-	if (loud.length > 0) {
-		const action = decideDelivery({
-			mainStatus: agent.status,
-			runningThreads,
-			autoWakeStreak: streak,
-			maxAutoWakes
-		});
-		if (action === "wake") {
-			agent.followup(join$1(loud), summaryOf(loud), metaOf(loud, true));
-			streak += 1;
-			woke = true;
-		} else if (action === "quiet") agent.inject(join$1(loud), summaryOf(loud), metaOf(loud, false));
-		else remaining = loud;
+function groupThreadsByMain(threads) {
+	const grouped = /* @__PURE__ */ new Map();
+	for (const thread of threads) {
+		const group = grouped.get(thread.mainSessionId);
+		if (group === void 0) grouped.set(thread.mainSessionId, [thread]);
+		else group.push(thread);
 	}
-	return {
-		record: {
-			...record,
-			autoWakeStreak: streak,
-			pendingNotes: remaining
-		},
-		woke
-	};
-}
-function join$1(notes) {
-	return notes.map((note) => note.text).join("\n\n");
-}
-function metaOf(notes, wake) {
-	return {
-		role: "report",
-		threads: notes.flatMap((note) => note.card === void 0 ? [] : [note.card]),
-		wake
-	};
-}
-function summaryOf(notes) {
-	const first = notes[0]?.text.split("\n", 1)[0] ?? "";
-	return notes.length === 1 ? first : msg().reportsSummary(notes.length);
+	return grouped;
 }
 // src/worktree.ts
 const execFileAsync = promisify(execFile);
 /** The system git, with repository hooks off (as DSH's worktree service does) and no prompts. */
 const systemGit = async (cwd, args) => {
+	const env = {
+		...process.env,
+		LC_ALL: "C",
+		GIT_TERMINAL_PROMPT: "0",
+		GIT_DISCOVERY_ACROSS_FILESYSTEM: "1"
+	};
+	for (const key of [
+		"GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_COMMON_DIR",
+		"GIT_CEILING_DIRECTORIES",
+		"GIT_INDEX_FILE",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_NAMESPACE",
+		"GIT_PREFIX",
+		"GIT_QUARANTINE_PATH"
+	]) delete env[key];
 	const { stdout } = await execFileAsync("git", [
 		"-c",
 		"core.hooksPath=/dev/null",
 		...args
 	], {
 		cwd,
-		env: {
-			...process.env,
-			GIT_TERMINAL_PROMPT: "0"
-		},
+		env,
 		maxBuffer: 1 << 20
 	});
 	return stdout;
@@ -1035,18 +690,623 @@ async function removeWorktree(git, worktree) {
 		};
 	}
 }
+// src/projects.ts
+const TITLE_MAX$1 = 60;
+const INSTRUCTIONS_MAX = 4e3;
+const GOAL_MAX = 8e3;
+const ICON_MAX = 40;
+const USAGE_PARALLELISM = 4;
+/** A full path in this system's own form, for the "write the full path" hint. */
+const FOLDER_EXAMPLE = process.platform === "win32" ? "C:\\Users\\me\\code\\app" : process.platform === "darwin" ? "/Users/me/code/app" : "/home/me/code/app";
+/** A refusal shown to the user as-is (not a bug). */
+var ProjectError = class extends Error {};
+function cleanTitle(title) {
+	const value = truncate(title.trim(), TITLE_MAX$1);
+	if (value.length === 0) throw new ProjectError(msg().emptyProjectTitle);
+	return value;
+}
+function cleanInstructions(instructions) {
+	return truncate((instructions ?? "").trim(), INSTRUCTIONS_MAX);
+}
+const sameModel = (a, b) => a?.provider === b?.provider && a?.model === b?.model && a?.reasoningEffort === b?.reasoningEffort;
+var Projects = class {
+	deps;
+	listeners = /* @__PURE__ */ new Set();
+	mutations = /* @__PURE__ */ new Map();
+	gitInitializations = /* @__PURE__ */ new Map();
+	constructor(deps) {
+		this.deps = deps;
+	}
+	/** Called after any change, so per-session tools can follow the new project roles. */
+	onChange(listener) {
+		this.listeners.add(listener);
+		return () => {
+			this.listeners.delete(listener);
+		};
+	}
+	changed() {
+		for (const listener of this.listeners) listener();
+	}
+	ofMain(sessionId) {
+		return this.deps.store.projectOfMain(sessionId);
+	}
+	/** The project a session belongs to: as its main conversation, or as one of its threads. */
+	ofSession(sessionId) {
+		const main = this.deps.store.thread(sessionId)?.mainSessionId ?? sessionId;
+		return this.deps.store.projectOfMain(main);
+	}
+	records() {
+		return this.deps.store.projects();
+	}
+	list() {
+		const grouped = groupThreadsByMain(this.deps.store.threads());
+		return this.records().map((project) => {
+			let threads = 0;
+			let running = 0;
+			let lastActivity = project.updatedAt;
+			for (const thread of grouped.get(project.mainSessionId) ?? []) {
+				if (!thread.archived) threads += 1;
+				if (thread.status === "starting" || thread.status === "running") running += 1;
+				if (thread.updatedAt > lastActivity) lastActivity = thread.updatedAt;
+			}
+			return {
+				...project,
+				threads,
+				running,
+				lastActivity
+			};
+		});
+	}
+	async create(input) {
+		const { store, host, now } = this.deps;
+		const title = cleanTitle(input.title);
+		let workspace;
+		let mainSessionId;
+		if (input.fromSessionId !== void 0) {
+			const existing = store.projectOfMain(input.fromSessionId);
+			if (existing !== void 0) return existing;
+			if (this.deps.isThread(input.fromSessionId)) throw new ProjectError(msg().threadNotProject);
+			workspace = host.workspaceOf(input.fromSessionId);
+			if (workspace === void 0) throw new ProjectError(msg().notInWorkspace);
+			mainSessionId = input.fromSessionId;
+		} else {
+			const folder = input.folder?.trim();
+			if (folder !== void 0 && folder.length > 0) {
+				if (!isAbsolute(folder)) throw new ProjectError(msg().absoluteFolder(FOLDER_EXAMPLE));
+				try {
+					workspace = await host.ensureWorkspace(folder, title);
+				} catch (error) {
+					throw new ProjectError(msg().badFolder(error instanceof Error ? error.message : String(error)));
+				}
+			} else {
+				if (input.workspaceId === void 0) throw new ProjectError(msg().pickFolder);
+				workspace = host.workspace(input.workspaceId);
+				if (workspace === void 0) throw new ProjectError(msg().workspaceNotFound);
+			}
+			mainSessionId = await host.createMainSession(workspace.id, title);
+		}
+		const at = now();
+		const project = {
+			id: this.deps.newProjectId(),
+			title,
+			workspaceId: workspace.id,
+			folder: workspace.path,
+			mainSessionId,
+			pinned: false,
+			instructions: cleanInstructions(input.instructions),
+			icon: "folder",
+			goal: "",
+			archived: false,
+			archivedSessionIds: null,
+			notify: "attention",
+			mainModel: null,
+			threadModel: null,
+			createdAt: at,
+			updatedAt: at
+		};
+		await store.putProject(project);
+		this.changed();
+		const git = await inspectProjectGit(this.deps.git ?? systemGit, project.folder);
+		return {
+			...project,
+			gitState: git.state
+		};
+	}
+	initializeGit(id) {
+		return this.mutate(id, () => {
+			const { folder } = this.require(id);
+			const pending = this.gitInitializations.get(folder);
+			if (pending !== void 0) return pending;
+			const initialization = this.initializeGitInFolder(folder);
+			this.gitInitializations.set(folder, initialization);
+			return initialization.finally(() => {
+				this.gitInitializations.delete(folder);
+			});
+		});
+	}
+	async initializeGitInFolder(folder) {
+		const git = this.deps.git ?? systemGit;
+		let inspection = await inspectProjectGit(git, folder);
+		if (inspection.state === "non-git") {
+			try {
+				await git(folder, [
+					"init",
+					"--template=",
+					"--"
+				]);
+			} catch (error) {
+				throw new ProjectError(msg().gitInitFailed(folder, error instanceof Error ? error.message : String(error)));
+			}
+			inspection = await inspectProjectGit(git, folder);
+		}
+		if (inspection.state === "repository" || inspection.state === "no-commit") return inspection.state;
+		const reason = "reason" in inspection ? inspection.reason : msg().notARepository(folder);
+		throw new ProjectError(msg().gitInitFailed(folder, reason));
+	}
+	require(id) {
+		const project = this.deps.store.project(id);
+		if (project === void 0) throw new ProjectError(msg().projectNotFound);
+		return project;
+	}
+	update(id, patch) {
+		return this.mutate(id, () => this.updateNow(id, patch));
+	}
+	async updateNow(id, patch) {
+		const project = this.require(id);
+		if (patch.mainModel !== void 0 && !sameModel(patch.mainModel, project.mainModel)) try {
+			await this.deps.host.applyModel(project.mainSessionId, patch.mainModel);
+		} catch (error) {
+			throw new ProjectError(msg().modelRefused(error instanceof Error ? error.message : String(error)));
+		}
+		const next = {
+			...project,
+			...patch.title === void 0 ? {} : { title: cleanTitle(patch.title) },
+			...patch.instructions === void 0 ? {} : { instructions: cleanInstructions(patch.instructions) },
+			...patch.icon === void 0 ? {} : { icon: truncate(patch.icon.trim(), ICON_MAX) || "folder" },
+			...patch.goal === void 0 ? {} : { goal: truncate(patch.goal.trim(), GOAL_MAX) },
+			...patch.notify === void 0 ? {} : { notify: patch.notify },
+			...patch.mainModel === void 0 ? {} : { mainModel: patch.mainModel },
+			...patch.threadModel === void 0 ? {} : { threadModel: patch.threadModel },
+			updatedAt: this.deps.now()
+		};
+		await this.deps.store.putProject(next);
+		if (patch.title !== void 0 && next.title !== project.title) try {
+			this.deps.host.rename(next.mainSessionId, next.title);
+		} catch {}
+		this.changed();
+		return next;
+	}
+	setPinned(id, pinned) {
+		return this.mutate(id, () => this.setPinnedNow(id, pinned));
+	}
+	async setPinnedNow(id, pinned) {
+		const next = {
+			...this.require(id),
+			pinned,
+			updatedAt: this.deps.now()
+		};
+		await this.deps.store.putProject(next);
+		this.changed();
+		return next;
+	}
+	/**
+	* Archive the project with its main conversation and threads (DSH archives the sessions: they
+	* leave the sidebar and cannot run; nothing is deleted). Refused while a thread is running.
+	*/
+	archive(id) {
+		return this.mutate(id, () => this.archiveNow(id));
+	}
+	async archiveNow(id) {
+		const project = this.require(id);
+		if (project.archived) return project;
+		const threads = this.deps.store.threadsOf(project.mainSessionId);
+		if (threads.some((t) => t.status === "running" || t.status === "starting")) throw new ProjectError(msg().archiveWhileRunning);
+		const { host } = this.deps;
+		const archivedSessionIds = [];
+		if (!host.isSessionArchived(project.mainSessionId)) {
+			try {
+				await host.archiveSession(project.mainSessionId);
+			} catch (error) {
+				throw new ProjectError(msg().mainBusy(error instanceof Error ? error.message : String(error)));
+			}
+			archivedSessionIds.push(project.mainSessionId);
+		}
+		for (const thread of threads) {
+			if (thread.archived || host.isSessionArchived(thread.id)) continue;
+			await host.archiveSession(thread.id).then(() => archivedSessionIds.push(thread.id), () => {});
+		}
+		const next = {
+			...project,
+			archived: true,
+			archivedSessionIds,
+			pinned: false,
+			updatedAt: this.deps.now()
+		};
+		await this.deps.store.putProject(next);
+		this.changed();
+		return next;
+	}
+	unarchive(id) {
+		return this.mutate(id, () => this.unarchiveNow(id));
+	}
+	async unarchiveNow(id) {
+		const project = this.require(id);
+		if (!project.archived) return project;
+		await this.restoreArchivedSessions(project);
+		const next = {
+			...project,
+			archived: false,
+			archivedSessionIds: null,
+			updatedAt: this.deps.now()
+		};
+		await this.deps.store.putProject(next);
+		this.changed();
+		return next;
+	}
+	mutate(id, run) {
+		const result = (this.mutations.get(id) ?? Promise.resolve()).then(run, run);
+		this.mutations.set(id, result);
+		return result.finally(() => {
+			if (this.mutations.get(id) === result) this.mutations.delete(id);
+		});
+	}
+	async restoreArchivedSessions(project) {
+		const threads = this.deps.store.threadsOf(project.mainSessionId);
+		const separatelyArchived = new Set(threads.filter((t) => t.archived).map((t) => t.id));
+		const ids = project.archivedSessionIds ?? [project.mainSessionId, ...threads.map((t) => t.id)];
+		for (const sessionId of ids) {
+			if (separatelyArchived.has(sessionId)) continue;
+			try {
+				await this.deps.host.unarchiveSession(sessionId);
+			} catch (error) {
+				throw new ProjectError(msg().restoreSessionFailed(sessionId, error instanceof Error ? error.message : String(error)));
+			}
+		}
+	}
+	/** Token usage of the main conversation and every thread ("使用情况" in the settings). */
+	async usage(id) {
+		const project = this.require(id);
+		const sessions = [{
+			sessionId: project.mainSessionId,
+			kind: "main",
+			n: null,
+			title: project.title
+		}, ...this.deps.store.threadsOf(project.mainSessionId).map((t) => ({
+			sessionId: t.id,
+			kind: "thread",
+			n: t.n,
+			title: t.title
+		}))];
+		const rows = [];
+		for (let start = 0; start < sessions.length; start += USAGE_PARALLELISM) {
+			const batch = await Promise.all(sessions.slice(start, start + USAGE_PARALLELISM).map(async (session) => {
+				const buckets = await this.deps.host.sessionUsage(session.sessionId).catch(() => null);
+				const input = buckets === null ? 0 : buckets.uncachedInputTokens + buckets.cacheReadTokens + buckets.cacheWriteTokens;
+				return {
+					...session,
+					input,
+					output: buckets?.outputTokens ?? 0
+				};
+			}));
+			rows.push(...batch);
+		}
+		const [main, ...threads] = rows;
+		threads.sort((a, b) => b.input + b.output - (a.input + a.output));
+		const ordered = main === void 0 ? threads : [main, ...threads];
+		return {
+			total: {
+				input: ordered.reduce((sum, row) => sum + row.input, 0),
+				output: ordered.reduce((sum, row) => sum + row.output, 0)
+			},
+			rows: ordered
+		};
+	}
+	/** Forget the project. Its main conversation and threads stay as ordinary sessions. Refused while a thread is running. */
+	remove(id) {
+		return this.mutate(id, () => this.removeNow(id));
+	}
+	async removeNow(id) {
+		const project = this.require(id);
+		if (this.deps.store.threadsOf(project.mainSessionId).some((t) => t.status === "running" || t.status === "starting")) throw new ProjectError(msg().deleteWhileRunning);
+		if (project.archived) await this.restoreArchivedSessions(project);
+		await this.deps.store.removeProject(id);
+		this.changed();
+	}
+};
+// src/api.ts
+const createInput = z.object({
+	title: z.string(),
+	workspaceId: z.string().optional(),
+	folder: z.string().optional(),
+	fromSessionId: z.string().optional(),
+	instructions: z.string().optional()
+});
+const modelInput = z.object({
+	provider: z.string(),
+	model: z.string(),
+	reasoningEffort: z.string().optional()
+});
+const updateInput = z.object({
+	id: z.string(),
+	title: z.string().optional(),
+	instructions: z.string().optional(),
+	icon: z.string().optional(),
+	goal: z.string().optional(),
+	notify: z.enum([
+		"all",
+		"attention",
+		"waiting",
+		"none"
+	]).optional(),
+	mainModel: modelInput.nullable().optional(),
+	threadModel: modelInput.nullable().optional()
+});
+const pinInput = z.object({
+	id: z.string(),
+	pinned: z.boolean()
+});
+const idInput = z.object({ id: z.string() });
+const mainInput = z.object({ mainSessionId: z.string() });
+const proposalsInput = z.object({
+	mainSessionId: z.string(),
+	ids: z.array(z.string())
+});
+const sessionsInput = z.object({ ids: z.array(z.string()).max(50) });
+const NOTIFY_TEXT_MAX = 160;
+/** Describe one session for a notification; null when it belongs to no (active) project. */
+function notifyTarget(id, deps) {
+	const thread = deps.thread(id);
+	const project = deps.projectOfMain(thread?.mainSessionId ?? id);
+	if (project === void 0 || project.archived) return null;
+	const clip = (text) => truncate(plainLine(text ?? ""), NOTIFY_TEXT_MAX);
+	if (thread === void 0) return {
+		sessionId: id,
+		kind: "main",
+		mainSessionId: id,
+		projectTitle: project.title,
+		level: project.notify,
+		waiting: false,
+		n: null,
+		title: null,
+		status: null,
+		text: clip(deps.lastReply(id))
+	};
+	const report = thread.lastReport;
+	const waiting = isWaiting(thread);
+	return {
+		sessionId: id,
+		kind: "thread",
+		mainSessionId: thread.mainSessionId,
+		projectTitle: project.title,
+		level: project.notify,
+		waiting,
+		n: thread.n,
+		title: thread.title,
+		status: thread.stopped ? "stopped" : report?.status ?? "no-report",
+		text: clip(waiting ? report?.decisions[0] ?? report?.summary : thread.stopped ? deps.lastReply(id) : report?.summary ?? deps.lastReply(id))
+	};
+}
+function summarize(thread) {
+	const { id, mainSessionId, n, title, status, resolved, archived, initiation, lastReport, stopped, error, createdAt, updatedAt } = thread;
+	return {
+		id,
+		mainSessionId,
+		n,
+		title,
+		status,
+		resolved,
+		archived,
+		initiation,
+		lastReport,
+		stopped,
+		error,
+		worktree: thread.worktree === null ? null : {
+			branch: thread.worktree.branch,
+			path: thread.worktree.path,
+			removed: thread.worktree.removed || thread.worktree.restored === true
+		},
+		createdAt,
+		updatedAt
+	};
+}
+/** A thread that stopped to ask the user something (Claude's raised hand). One the user stopped no longer asks. */
+function isWaiting(thread) {
+	const status = thread.lastReport?.status;
+	return !thread.resolved && !thread.archived && !thread.stopped && thread.status === "idle" && (status === "needs_decision" || status === "blocked");
+}
+function parse(schema, payload) {
+	const result = schema.safeParse(payload);
+	if (!result.success) throw new ProjectError(msg().badRequest(result.error.issues.map((issue) => issue.message)));
+	return result.data;
+}
+function apiHandlers(deps) {
+	const { projects, manager, threadsOf, plugin } = deps;
+	const projectThreads = (mainIds) => deps.threads().filter((t) => mainIds.has(t.mainSessionId));
+	const requireThread = (id) => {
+		const thread = deps.thread(id);
+		if (thread === void 0) throw new ProjectError(msg().threadNotFound);
+		return thread;
+	};
+	return {
+		ping: () => ({
+			ok: true,
+			plugin
+		}),
+		"projects.list": () => projects.list(),
+		"projects.create": (payload) => projects.create(parse(createInput, payload)),
+		"projects.initializeGit": (payload) => projects.initializeGit(parse(idInput.strict(), payload).id),
+		"projects.update": (payload) => {
+			const { id, ...patch } = parse(updateInput, payload);
+			return projects.update(id, patch);
+		},
+		"projects.pin": (payload) => {
+			const { id, pinned } = parse(pinInput, payload);
+			return projects.setPinned(id, pinned);
+		},
+		"projects.archive": (payload) => projects.archive(parse(idInput, payload).id),
+		"projects.usage": (payload) => projects.usage(parse(idInput, payload).id),
+		/** DSH's model catalog (providers, models, reasoning efforts, the default) for the model menus. */
+		"models.catalog": () => deps.modelCatalog(),
+		/** Sessions that just stopped running, as far as they belong to projects (notifications). */
+		"notifications.describe": (payload) => parse(sessionsInput, payload).ids.flatMap((id) => {
+			const target = notifyTarget(id, {
+				thread: deps.thread,
+				projectOfMain: (main) => projects.ofMain(main),
+				lastReply: deps.lastReply
+			});
+			return target === null ? [] : [target];
+		}),
+		"projects.unarchive": (payload) => projects.unarchive(parse(idInput, payload).id),
+		"projects.remove": async (payload) => {
+			await projects.remove(parse(idInput, payload).id);
+			return { ok: true };
+		},
+		/** Which project (if any) a session belongs to, and whether it is a thread. */
+		"sessions.role": (payload) => {
+			const { id } = parse(idInput, payload);
+			return {
+				project: projects.ofSession(id) ?? null,
+				thread: manager.isThread(id)
+			};
+		},
+		"threads.list": (payload) => threadsOf(parse(mainInput, payload).mainSessionId).map(summarize),
+		/** One thread for the thread pane header, with its project's title. */
+		"threads.get": (payload) => {
+			const thread = requireThread(parse(idInput, payload).id);
+			return {
+				...summarize(thread),
+				projectTitle: projects.ofMain(thread.mainSessionId)?.title ?? null
+			};
+		},
+		"threads.resolve": async (payload) => summarize(await manager.setResolved(parse(idInput, payload).id, true)),
+		"threads.reopen": async (payload) => summarize(await manager.setResolved(parse(idInput, payload).id, false)),
+		"threads.stop": async (payload) => summarize(await manager.stop(parse(idInput, payload).id)),
+		"threads.directory": (payload) => manager.directoryRecovery(parse(idInput, payload).id),
+		"threads.restoreDirectory": async (payload) => {
+			await manager.restoreDirectory(parse(idInput, payload).id);
+			return { ok: true };
+		},
+		"threads.archive": async (payload) => summarize(await manager.setArchived(parse(idInput, payload).id, true)),
+		"threads.unarchive": async (payload) => summarize(await manager.setArchived(parse(idInput, payload).id, false)),
+		/** Ids of every resolved thread; the client locks their composers. */
+		"threads.resolved": () => projectThreads(new Set(projects.records().map((p) => p.mainSessionId))).filter((t) => t.resolved).map((t) => t.id),
+		/**
+		* Thread ids (hidden from the sidebar) and, per project main conversation, how many threads
+		* it has, how many run and how many wait on the user (its row shows ↳N and a state mark).
+		*/
+		"sessions.kinds": () => {
+			const records = projects.records();
+			const threads = projectThreads(new Set(records.map((p) => p.mainSessionId)));
+			const grouped = groupThreadsByMain(threads);
+			return {
+				threads: threads.map((t) => t.id),
+				mains: records.map((p) => {
+					const threadIds = [];
+					const waitingThreadIds = [];
+					let running = 0;
+					for (const thread of (grouped.get(p.mainSessionId) ?? []).sort(byNumber)) {
+						if (!thread.archived) threadIds.push(thread.id);
+						if (thread.status === "running" || thread.status === "starting") running += 1;
+						if (isWaiting(thread)) waitingThreadIds.push(thread.id);
+					}
+					return {
+						id: p.mainSessionId,
+						icon: p.icon,
+						threads: threadIds.length,
+						running,
+						waiting: waitingThreadIds.length,
+						waitingThreadIds,
+						threadIds
+					};
+				})
+			};
+		},
+		"proposals.list": (payload) => manager.proposals(parse(mainInput, payload).mainSessionId),
+		"proposals.start": (payload) => {
+			const { mainSessionId, ids } = parse(proposalsInput, payload);
+			return manager.startProposals(mainSessionId, ids);
+		},
+		"proposals.dismiss": async (payload) => {
+			const { mainSessionId, ids } = parse(proposalsInput, payload);
+			await manager.dismissProposals(mainSessionId, ids);
+			return { ok: true };
+		}
+	};
+}
+// src/delivery.ts
+/** What to do with pending loud notes right now. */
+function decideDelivery(input) {
+	if (input.mainStatus === "running") return "hold";
+	if (input.runningThreads > 0) return "hold";
+	if (input.autoWakeStreak >= input.maxAutoWakes) return "quiet";
+	return "wake";
+}
+/**
+* Deliver what can be delivered now and return the updated record (pure; the caller
+* persists it). Quiet notes are always injected; loud notes follow `decideDelivery`.
+*/
+function flushNotes(record, agent, runningThreads, maxAutoWakes) {
+	if (record.pendingNotes.length === 0) return {
+		record,
+		woke: false
+	};
+	const quiet = record.pendingNotes.filter((note) => note.quiet);
+	const loud = record.pendingNotes.filter((note) => !note.quiet);
+	if (quiet.length > 0) agent.inject(join$1(quiet), summaryOf(quiet), metaOf(quiet, false));
+	let remaining = [];
+	let streak = record.autoWakeStreak;
+	let woke = false;
+	if (loud.length > 0) {
+		const action = decideDelivery({
+			mainStatus: agent.status,
+			runningThreads,
+			autoWakeStreak: streak,
+			maxAutoWakes
+		});
+		if (action === "wake") {
+			agent.followup(join$1(loud), summaryOf(loud), metaOf(loud, true));
+			streak += 1;
+			woke = true;
+		} else if (action === "quiet") agent.inject(join$1(loud), summaryOf(loud), metaOf(loud, false));
+		else remaining = loud;
+	}
+	return {
+		record: {
+			...record,
+			autoWakeStreak: streak,
+			pendingNotes: remaining
+		},
+		woke
+	};
+}
+function join$1(notes) {
+	return notes.map((note) => note.text).join("\n\n");
+}
+function metaOf(notes, wake) {
+	return {
+		role: "report",
+		threads: notes.flatMap((note) => note.card === void 0 ? [] : [note.card]),
+		wake
+	};
+}
+function summaryOf(notes) {
+	const first = notes[0]?.text.split("\n", 1)[0] ?? "";
+	return notes.length === 1 ? first : msg().reportsSummary(notes.length);
+}
 // src/manager.ts
 /** Longest report summary carried on a transcript card. */
 const CARD_SUMMARY_MAX = 160;
 /** Changed files a transcript card lists (the thread pane has the rest). */
 const CARD_FILES_MAX = 4;
+const PROPOSAL_HISTORY_MS = 2592e6;
+const PROPOSAL_PRUNE_BATCH = 32;
 function cardOf(thread) {
 	const card = {
 		threadId: thread.id,
 		n: thread.n,
 		title: thread.title
 	};
-	return thread.worktree === null ? card : {
+	return thread.worktree === null || thread.worktree.removed || thread.worktree.restored ? card : {
 		...card,
 		branch: thread.worktree.branch
 	};
@@ -1095,6 +1355,11 @@ var ThreadManager = class {
 	openings = /* @__PURE__ */ new Map();
 	/** Threads whose round ended but whose note is not queued yet; delivery counts them as running. */
 	settling = /* @__PURE__ */ new Set();
+	/** DSH inserts its job notice immediately before waking an idle agent. */
+	jobNotices = /* @__PURE__ */ new Map();
+	backgroundTurns = /* @__PURE__ */ new Map();
+	cleaning = /* @__PURE__ */ new Set();
+	restoring = /* @__PURE__ */ new Map();
 	/** Messages each non-thread session has received since the plugin loaded; the lead reminder follows it. */
 	inboxCounts = /* @__PURE__ */ new Map();
 	constructor(deps) {
@@ -1114,7 +1379,54 @@ var ThreadManager = class {
 	/** The live worktree a thread works in, if any (for its system prompt). */
 	worktreeOf(sessionId) {
 		const worktree = this.deps.store.thread(sessionId)?.worktree ?? null;
-		return worktree === null || worktree.removed ? null : worktree;
+		return worktree === null || worktree.removed || worktree.restored ? null : worktree;
+	}
+	/** The saved destination, when this session needs the user to confirm a directory change. */
+	directoryRecovery(threadId) {
+		const thread = this.deps.store.thread(threadId);
+		const tree = thread?.worktree;
+		if (thread === void 0 || tree == null || tree.restored) return null;
+		const worktree = worktreeFolder(tree);
+		if (!tree.removed && !this.cleaning.has(threadId) && this.deps.host.directoryExists(worktree)) return null;
+		return {
+			folder: this.deps.store.projectOfMain(thread.mainSessionId)?.folder ?? worktreeFolder({
+				path: tree.repositoryRoot,
+				subdir: tree.subdir
+			}),
+			worktree
+		};
+	}
+	/** Only called by an explicit user action. Never enqueue the earlier instruction for replay. */
+	restoreDirectory(threadId) {
+		const pending = this.restoring.get(threadId);
+		if (pending !== void 0) return pending;
+		const result = this.restoreDirectoryNow(threadId);
+		this.restoring.set(threadId, result);
+		return result.finally(() => {
+			this.restoring.delete(threadId);
+		});
+	}
+	async restoreDirectoryNow(threadId) {
+		const { host, store, now } = this.deps;
+		if (this.cleaning.has(threadId) || host.isRunning(threadId)) throw new ThreadError(msg().restoreDirectoryBusy);
+		const recovery = this.directoryRecovery(threadId);
+		if (recovery === null) return;
+		try {
+			if (await host.resolve(threadId) === void 0) throw new Error(msg().threadNotFound);
+			if (host.isRunning(threadId)) throw new Error(msg().restoreDirectoryBusy);
+			await host.enterDirectory(threadId, recovery.folder);
+			const thread = store.thread(threadId);
+			if (thread?.worktree != null) await store.putThread({
+				...thread,
+				worktree: {
+					...thread.worktree,
+					restored: true
+				},
+				updatedAt: now()
+			});
+		} catch (error) {
+			throw new ThreadError(msg().restoreDirectoryFailed(recovery.folder, error instanceof Error ? error.message : String(error)));
+		}
 	}
 	/**
 	* How many messages (the user's, or our reports) a main conversation has received since the
@@ -1137,10 +1449,14 @@ var ThreadManager = class {
 	}
 	opening(mainSessionId, task) {
 		const next = (this.openings.get(mainSessionId) ?? Promise.resolve()).then(task, task);
-		this.openings.set(mainSessionId, next.catch(() => void 0));
+		const tail = next.catch(() => void 0);
+		this.openings.set(mainSessionId, tail);
+		tail.then(() => {
+			if (this.openings.get(mainSessionId) === tail) this.openings.delete(mainSessionId);
+		});
 		return next;
 	}
-	async openNow(mainSessionId, input) {
+	async openNow(mainSessionId, input, proposalId = null) {
 		const { store, host, config, now } = this.deps;
 		if (this.isThread(mainSessionId)) throw new ThreadError(msg().noNestedThreads);
 		if (!this.isDispatcher(mainSessionId)) throw new ThreadError(msg().notAProject);
@@ -1174,6 +1490,7 @@ var ThreadManager = class {
 			title,
 			task,
 			initiation: input.initiation,
+			proposalId,
 			status: "starting",
 			resolved: false,
 			archived: false,
@@ -1260,6 +1577,8 @@ var ThreadManager = class {
 		if (agent === void 0) throw new ThreadError(msg().unreachable(n));
 		const at = this.deps.now();
 		const current = this.deps.store.thread(thread.id) ?? thread;
+		const recovery = this.directoryRecovery(thread.id);
+		if (recovery !== null) throw new ThreadError(msg().restoreDirectoryFirst(n, recovery.folder));
 		const next = current.round === null ? {
 			...current,
 			status: "running",
@@ -1321,16 +1640,25 @@ var ThreadManager = class {
 			if (agent.status === "idle") await this.onIdle(thread.id);
 		}
 		for (const main of store.mains()) if (main.pendingNotes.length > 0) await this.flush(main.id);
+		await this.pruneProposalHistory();
 	}
 	/**
 	* A message entered a session's inbox. A user message in an idle thread starts a user-driven
-	* round; in any round, the user's words are kept for the report. Anything else that wakes an
-	* idle thread (DSH's own notices, such as a background job finishing) starts no round here: a
-	* stopped thread stays stopped through it, and any other thread opens a round only if it
-	* reports in that turn (recordReport).
+	* round; in any round, the user's words are kept for the report. An idle job notice only
+	* counts if DSH actually starts the agent, since an inject uses the same source kind.
 	*/
 	async onInbox(sessionId, sourceKind, seq, text = "") {
 		if (!this.isThread(sessionId)) this.inboxCounts.set(sessionId, this.inboxCount(sessionId) + 1);
+		if (sourceKind === "tool-jobs") {
+			const thread = this.deps.store.thread(sessionId);
+			if (thread?.status === "idle" && thread.round === null && !thread.stopped && this.isDispatcher(thread.mainSessionId)) {
+				const notice = { seq };
+				this.jobNotices.set(sessionId, notice);
+				queueMicrotask(() => {
+					if (this.jobNotices.get(sessionId) === notice) this.jobNotices.delete(sessionId);
+				});
+			}
+		} else this.jobNotices.delete(sessionId);
 		if (sourceKind !== "user") return;
 		const thread = this.deps.store.thread(sessionId);
 		if (thread === void 0) {
@@ -1338,6 +1666,7 @@ var ThreadManager = class {
 			return;
 		}
 		if (!this.isDispatcher(thread.mainSessionId)) return;
+		if (this.directoryRecovery(sessionId) !== null) return;
 		const said = text.trim().length === 0 ? [] : [text.trim()];
 		const at = this.deps.now();
 		if (thread.round !== null) {
@@ -1362,6 +1691,12 @@ var ThreadManager = class {
 			updatedAt: at
 		});
 	}
+	onRunning(sessionId) {
+		const job = this.jobNotices.get(sessionId);
+		if (job === void 0) return;
+		this.jobNotices.delete(sessionId);
+		this.backgroundTurns.set(sessionId, job.seq);
+	}
 	/** The user spoke in a main conversation: automatic wake-ups may start again. */
 	onMainUserMessage(mainSessionId) {
 		return this.serial(mainSessionId, async () => {
@@ -1375,21 +1710,26 @@ var ThreadManager = class {
 	}
 	/** A session went idle: settle a thread's round, or deliver notes held for a main conversation. */
 	async onIdle(sessionId) {
+		const backgroundSeq = this.backgroundTurns.get(sessionId);
+		this.backgroundTurns.delete(sessionId);
 		const thread = this.deps.store.thread(sessionId);
 		if (thread === void 0) {
 			if (this.deps.store.main(sessionId).pendingNotes.length > 0) await this.flush(sessionId);
 			return;
 		}
 		if (thread.round === null) {
-			if (thread.status === "running") await this.deps.store.putThread({
+			const stopped = backgroundSeq !== void 0 && this.deps.host.stoppedByUser(sessionId, backgroundSeq);
+			if (thread.status === "running" || stopped) await this.deps.store.putThread({
 				...thread,
 				status: "idle",
+				stopped: thread.stopped || stopped,
 				updatedAt: this.deps.now()
 			});
+			if (backgroundSeq !== void 0) await this.flush(thread.mainSessionId);
 			return;
 		}
 		const stopped = this.deps.host.stoppedByUser(thread.id, thread.roundStartSeq ?? 0);
-		if (!stopped && thread.round === "dispatch" && thread.reminder === null && this.deps.config.reportReminder && currentReport(thread) === null && await this.remind(thread)) return;
+		if (!stopped && !thread.late && thread.round === "dispatch" && thread.reminder === null && this.deps.config.reportReminder && currentReport(thread) === null && await this.remind(thread)) return;
 		this.settling.add(thread.id);
 		try {
 			await this.settle(thread, stopped);
@@ -1485,67 +1825,111 @@ var ThreadManager = class {
 			expiresAt
 		}));
 		for (const record of records) await store.putProposal(record);
+		await this.pruneProposalHistory(mainSessionId);
 		return records;
 	}
 	/** Proposals still waiting for the user (pending) or for a free slot (queued). Expired ones are dropped. */
 	proposals(mainSessionId) {
-		const now = this.deps.now();
-		return this.deps.store.proposalsOf(mainSessionId).filter((p) => p.state === "pending" && p.expiresAt > now || p.state === "queued");
+		const now = Date.parse(this.deps.now());
+		return this.deps.store.proposalsOf(mainSessionId).filter((p) => p.state === "pending" && Date.parse(p.expiresAt) > now || p.state === "queued");
 	}
 	/** The user picked proposals: open as many as the running limit allows, queue the rest. */
-	async startProposals(mainSessionId, ids) {
+	startProposals(mainSessionId, ids) {
 		const { store } = this.deps;
-		for (const id of ids) {
-			const proposal = store.proposal(id);
-			if (proposal === void 0 || proposal.mainSessionId !== mainSessionId || proposal.state !== "pending") continue;
-			await store.putProposal({
-				...proposal,
-				state: "queued"
-			});
-		}
-		await this.drainQueue(mainSessionId);
-		return ids.flatMap((id) => {
-			const proposal = store.proposal(id);
-			return proposal === void 0 ? [] : [proposal];
+		return this.opening(mainSessionId, async () => {
+			if (!this.isDispatcher(mainSessionId)) return [];
+			const now = Date.parse(this.deps.now());
+			const accepted = [];
+			for (const id of new Set(ids)) {
+				const proposal = store.proposal(id);
+				if (proposal === void 0 || proposal.mainSessionId !== mainSessionId || proposal.state === "dismissed") continue;
+				if (proposal.state === "pending") {
+					if (!(Date.parse(proposal.expiresAt) > now)) continue;
+					await store.putProposal({
+						...proposal,
+						state: "queued"
+					});
+				}
+				accepted.push(id);
+			}
+			if (accepted.length > 0) await this.drainQueueNow(mainSessionId);
+			return accepted.flatMap((id) => store.proposal(id) ?? []);
 		});
 	}
-	async dismissProposals(mainSessionId, ids) {
-		for (const id of ids) {
-			const proposal = this.deps.store.proposal(id);
-			if (proposal === void 0 || proposal.mainSessionId !== mainSessionId) continue;
-			if (proposal.state === "pending" || proposal.state === "queued") await this.deps.store.putProposal({
-				...proposal,
-				state: "dismissed"
-			});
-		}
+	dismissProposals(mainSessionId, ids) {
+		return this.opening(mainSessionId, async () => {
+			for (const id of ids) {
+				const proposal = this.deps.store.proposal(id);
+				if (proposal === void 0 || proposal.mainSessionId !== mainSessionId) continue;
+				if (proposal.state === "pending" || proposal.state === "queued") await this.deps.store.putProposal({
+					...proposal,
+					state: "dismissed",
+					settledAt: this.deps.now()
+				});
+			}
+		});
 	}
 	/** Start queued proposals, oldest first, while there is room under `maxRunning`. */
 	drainQueue(mainSessionId) {
-		return this.opening(mainSessionId, async () => {
-			for (const proposal of this.deps.store.proposalsOf(mainSessionId)) {
-				if (proposal.state !== "queued") continue;
-				if (this.runningCount(mainSessionId) >= this.deps.config.maxRunning) return;
-				try {
-					const thread = await this.openNow(mainSessionId, {
-						title: proposal.title,
-						task: proposal.task,
-						initiation: "proposal",
-						worktree: proposal.worktree
-					});
-					await this.deps.store.putProposal({
-						...proposal,
-						state: "started",
-						threadId: thread.id
-					});
-				} catch (error) {
-					this.deps.warn(`dsh-threads: could not start proposal ${proposal.id}: ${String(error)}`);
-					await this.deps.store.putProposal({
-						...proposal,
-						state: "dismissed"
-					});
-				}
+		return this.opening(mainSessionId, () => this.drainQueueNow(mainSessionId));
+	}
+	async drainQueueNow(mainSessionId) {
+		const linked = new Map(this.deps.store.threadsOf(mainSessionId).flatMap((thread) => thread.proposalId == null ? [] : [[thread.proposalId, thread]]));
+		for (const proposal of this.deps.store.proposalsOf(mainSessionId)) {
+			if (proposal.state !== "queued") continue;
+			const previous = linked.get(proposal.id);
+			if (previous !== void 0) {
+				if (previous.status === "starting") continue;
+				await this.deps.store.putProposal({
+					...proposal,
+					state: previous.status === "failed" ? "dismissed" : "started",
+					threadId: previous.id,
+					settledAt: this.deps.now()
+				});
+				continue;
 			}
-		});
+			if (this.runningCount(mainSessionId) >= this.deps.config.maxRunning) return;
+			let thread;
+			try {
+				thread = await this.openNow(mainSessionId, {
+					title: proposal.title,
+					task: proposal.task,
+					initiation: "proposal",
+					worktree: proposal.worktree
+				}, proposal.id);
+			} catch (error) {
+				this.deps.warn(`dsh-threads: could not start proposal ${proposal.id}: ${String(error)}`);
+				await this.deps.store.putProposal({
+					...proposal,
+					state: "dismissed",
+					settledAt: this.deps.now()
+				});
+				continue;
+			}
+			await this.deps.store.putProposal({
+				...proposal,
+				state: "started",
+				threadId: thread.id,
+				settledAt: this.deps.now()
+			});
+		}
+	}
+	/** Bound writes to the single-file domain. Queued work and links to existing threads are kept. */
+	async pruneProposalHistory(mainSessionId) {
+		const { store, now, warn } = this.deps;
+		const cutoff = Date.parse(now()) - PROPOSAL_HISTORY_MS;
+		const linked = new Set(store.threads().flatMap((thread) => thread.proposalId ?? []));
+		const safeToRemove = (p) => p.state !== "queued" && !linked.has(p.id) && (p.threadId === null || store.thread(p.threadId) === void 0) && Date.parse(p.expiresAt) <= cutoff && (p.settledAt == null || Date.parse(p.settledAt) <= cutoff);
+		const proposals = mainSessionId === void 0 ? store.proposals() : store.proposalsOf(mainSessionId);
+		for (const candidate of proposals.filter(safeToRemove).slice(0, PROPOSAL_PRUNE_BATCH)) try {
+			await this.opening(candidate.mainSessionId, async () => {
+				const current = store.proposal(candidate.id);
+				if (current !== void 0 && safeToRemove(current)) await store.removeProposal(current.id);
+			});
+		} catch (error) {
+			warn(`dsh-threads: could not prune proposal ${candidate.id}: ${String(error)}`);
+			return;
+		}
 	}
 	/** "标记已解决 / 重新打开" from the thread pane. A resolved thread's composer is locked in the UI. */
 	async setResolved(threadId, resolved) {
@@ -1622,8 +2006,9 @@ var ThreadManager = class {
 		const seq = store.thread(threadId)?.round === null ? (await host.resolve(threadId))?.seq : void 0;
 		const thread = store.thread(threadId);
 		if (thread === void 0) throw new ThreadError(msg().reportFromThreadsOnly);
+		if (thread.stopped && thread.round === null) throw new ThreadError(msg().reportAfterStop);
 		const report = normalizeReport(input, config.summaryMaxChars, now());
-		const late = thread.round === null && thread.status !== "failed" && thread.status !== "starting" && !thread.stopped && this.isDispatcher(thread.mainSessionId);
+		const late = thread.round === null && thread.status !== "failed" && thread.status !== "starting" && this.isDispatcher(thread.mainSessionId);
 		await store.putThread(late ? {
 			...thread,
 			status: "running",
@@ -1631,7 +2016,7 @@ var ThreadManager = class {
 			late: true,
 			userMessages: [],
 			reminder: null,
-			roundStartSeq: seq ?? thread.roundStartSeq,
+			roundStartSeq: this.backgroundTurns.get(threadId) ?? seq ?? thread.roundStartSeq,
 			roundStartedAt: report.at,
 			lastReport: report,
 			updatedAt: report.at
@@ -1649,8 +2034,8 @@ var ThreadManager = class {
 			if (main.pendingNotes.length === 0) return;
 			const agent = await this.deps.host.resolve(mainSessionId);
 			if (agent === void 0) return;
-			const settling = this.deps.store.threadsOf(mainSessionId).filter((t) => this.settling.has(t.id)).length;
-			const { record } = flushNotes(main, agent, this.runningCount(mainSessionId) + settling, this.deps.config.maxAutoWakes);
+			const active = this.deps.store.threadsOf(mainSessionId).filter((t) => t.status === "starting" || t.status === "running" || this.settling.has(t.id) || this.backgroundTurns.has(t.id)).length;
+			const { record } = flushNotes(main, agent, active, this.deps.config.maxAutoWakes);
 			await this.deps.store.putMain(record);
 		});
 	}
@@ -1664,33 +2049,40 @@ var ThreadManager = class {
 	}
 	/** Worktrees `/thread cleanup` would remove: threads of this main conversation that are not running. */
 	cleanupCandidates(mainSessionId) {
-		return this.deps.store.threadsOf(mainSessionId).filter((t) => t.worktree !== null && !t.worktree.removed && t.status !== "running" && t.status !== "starting");
+		return this.deps.store.threadsOf(mainSessionId).filter((t) => this.canClean(t));
+	}
+	canClean(thread) {
+		return thread.worktree !== null && !thread.worktree.removed && thread.status !== "running" && thread.status !== "starting" && !this.cleaning.has(thread.id) && !this.restoring.has(thread.id) && !this.deps.host.isRunning(thread.id);
 	}
 	/** `/thread cleanup confirm`: remove those worktrees (never forced) and say what happened to each. */
 	async cleanupWorktrees(mainSessionId) {
 		const lines = [];
-		for (const thread of this.cleanupCandidates(mainSessionId)) {
-			const worktree = thread.worktree;
-			let result;
+		for (const candidate of this.cleanupCandidates(mainSessionId)) {
+			const thread = this.deps.store.thread(candidate.id);
+			if (thread === void 0 || !this.canClean(thread)) continue;
+			const { worktree } = thread;
+			this.cleaning.add(thread.id);
 			try {
-				result = await this.deps.host.removeWorktree(worktree);
+				const result = await this.deps.host.removeWorktree(worktree);
+				if (result.outcome === "dirty") {
+					lines.push(msg().cleanupDirty(thread.n, worktree.path));
+					continue;
+				}
+				const latest = this.deps.store.thread(thread.id) ?? thread;
+				await this.deps.store.putThread({
+					...latest,
+					worktree: {
+						...worktree,
+						removed: true
+					},
+					updatedAt: this.deps.now()
+				});
+				lines.push(msg().cleanupRemoved(thread.n, worktree.branch, result.branchKept));
 			} catch (error) {
 				lines.push(msg().cleanupFailed(thread.n, error instanceof Error ? error.message : String(error)));
-				continue;
+			} finally {
+				this.cleaning.delete(thread.id);
 			}
-			if (result.outcome === "dirty") {
-				lines.push(msg().cleanupDirty(thread.n, worktree.path));
-				continue;
-			}
-			await this.deps.store.putThread({
-				...thread,
-				worktree: {
-					...worktree,
-					removed: true
-				},
-				updatedAt: this.deps.now()
-			});
-			lines.push(msg().cleanupRemoved(thread.n, worktree.branch, result.branchKept));
 		}
 		return lines;
 	}
@@ -1730,13 +2122,36 @@ var ThreadManager = class {
 */
 function registerThreadCommand(ctx, manager, packageName) {
 	ctx.commands.register({
-		definitionId: CommandDefinitionId(packageName),
+		definitionId: packageName,
 		name: "thread",
 		description: "Open a thread / 开一个讨论串: /thread [-w] <task>; /thread stop <n>; /thread cleanup",
-		input: { hint: "[-w] <task> | stop <n> | cleanup" },
+		input: { hint: "[-w] <task> | stop <n> | cleanup | restore" },
 		handler: async ({ agent, rawInput }) => {
 			const m = msg();
 			const input = rawInput.trim();
+			if (manager.isThread(agent.id) && (input === "restore" || input === "restore confirm")) {
+				const recovery = manager.directoryRecovery(agent.id);
+				if (recovery === null) return {
+					kind: "success",
+					text: m.restoreDirectoryNone
+				};
+				if (input === "restore") return {
+					kind: "success",
+					text: m.restoreDirectoryConfirm(recovery.folder)
+				};
+				try {
+					await manager.restoreDirectory(agent.id);
+					return {
+						kind: "success",
+						text: m.restoreDirectoryDone(recovery.folder)
+					};
+				} catch (error) {
+					return {
+						kind: "error",
+						text: error instanceof Error ? error.message : String(error)
+					};
+				}
+			}
 			if (!manager.isDispatcher(agent.id)) return {
 				kind: "error",
 				text: m.notAProject
@@ -1928,6 +2343,9 @@ function createHost(ctx) {
 		async archiveSession(sessionId) {
 			await ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: false });
 		},
+		isSessionArchived(sessionId) {
+			return ctx.workspaceRegistry.archivedSessionIds.includes(sessionId);
+		},
 		async unarchiveSession(sessionId) {
 			await ctx.workspaceRegistry.unarchiveSession(sessionId);
 		},
@@ -1970,6 +2388,14 @@ function createHost(ctx) {
 			if (agent === void 0 || directories === void 0) throw new Error(msg().cannotEnter(threadId, path));
 			await directories.set(agent, path);
 		},
+		directoryExists: (path) => {
+			try {
+				return statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+			} catch {
+				return false;
+			}
+		},
+		isRunning: (id) => live(id)?.status === "running",
 		removeWorktree: (worktree) => removeWorktree(systemGit, worktree),
 		/** The latest assistant reply in a live session (searching its recent events only). */
 		lastReply(sessionId) {
@@ -2532,20 +2958,6 @@ function registerRpc(connection, handlers) {
 		fetch: (request) => dispatchRpc(handlers, request)
 	});
 }
-// src/store.ts
-function byCreated(a, b) {
-	return a.createdAt.localeCompare(b.createdAt);
-}
-function emptyMain(id) {
-	return {
-		id,
-		autoWakeStreak: 0,
-		pendingNotes: []
-	};
-}
-function byNumber(a, b) {
-	return a.n - b.n;
-}
 // src/storage.ts
 const reportSchema = z.object({
 	status: z.enum([
@@ -2570,6 +2982,7 @@ const threadSchema = z.object({
 		"offer",
 		"proposal"
 	]),
+	proposalId: z.string().nullable().default(null),
 	status: z.enum([
 		"starting",
 		"running",
@@ -2590,7 +3003,8 @@ const threadSchema = z.object({
 		branch: z.string(),
 		baseCommit: z.string(),
 		repositoryRoot: z.string(),
-		removed: z.boolean().default(false)
+		removed: z.boolean().default(false),
+		restored: z.boolean().default(false)
 	}).nullable().default(null),
 	reminder: z.object({ fallback: z.string().nullable() }).nullable().default(null),
 	stopped: z.boolean().default(false),
@@ -2633,7 +3047,8 @@ const proposalSchema = z.object({
 	worktree: z.boolean().default(false),
 	threadId: z.string().nullable(),
 	createdAt: z.string(),
-	expiresAt: z.string()
+	expiresAt: z.string(),
+	settledAt: z.string().nullable().default(null)
 });
 const modelSchema = z.object({
 	provider: z.string(),
@@ -2651,6 +3066,7 @@ const projectSchema = z.object({
 	icon: z.string().default("folder"),
 	goal: z.string().default(""),
 	archived: z.boolean().default(false),
+	archivedSessionIds: z.array(z.string()).nullable().default(null),
 	notify: z.enum([
 		"all",
 		"attention",
@@ -2690,8 +3106,12 @@ async function openStore(storageDomain) {
 	const values = (table) => [...table.entries()].map(([, record]) => record);
 	return {
 		proposal: (id) => proposals.get(id),
+		proposals: () => values(proposals),
 		proposalsOf: (mainSessionId) => values(proposals).filter((p) => p.mainSessionId === mainSessionId).sort(byCreated),
 		putProposal: (record) => proposals.put(record.id, record),
+		removeProposal: async (id) => {
+			await proposals.delete(id);
+		},
 		thread: (id) => threads.get(id),
 		threads: () => values(threads),
 		threadsOf: (mainSessionId) => values(threads).filter((t) => t.mainSessionId === mainSessionId).sort(byNumber),
@@ -2744,11 +3164,14 @@ async function apply(ctx, config) {
 	const fail = (error) => warn(`dsh-threads: ${String(error)}`);
 	ctx.on("agent/status", ({ agent, status }) => {
 		if (status === "idle") manager.onIdle(agent.id).catch(fail);
+		else manager.onRunning(agent.id);
 	});
 	ctx.on("agent/inbox/inserted", ({ agent, message }) => {
 		const text = textOf(message.content) ?? "";
 		manager.onInbox(agent.id, message.source.kind, Number(agent.session.seq), text).catch(fail);
 	});
+	ctx.on("system-prompt/assemble", (assembly, { agent }, next) => agent === void 0 || manager.directoryRecovery(agent.id) === null ? next() : Promise.resolve(assembly), { prepend: true });
+	ctx.on("agent/pre-step", ({ agent }, next) => manager.directoryRecovery(agent.id) === null ? next() : Promise.resolve({ kind: "reject" }), { prepend: true });
 	installPerAgent(ctx, manager, projects, config);
 	registerThreadCommand(ctx, manager, name$1);
 	manager.recover().catch(fail);

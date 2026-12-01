@@ -14,10 +14,13 @@ const CARD_SUMMARY_MAX = 160
 const CARD_FILES_MAX = 4
 /** The user's latest messages in one thread round kept for its report. */
 const USER_MESSAGES_MAX = 5
+const PROPOSAL_HISTORY_MS = 30 * 86_400_000
+const PROPOSAL_PRUNE_BATCH = 32
 
 function cardOf(thread: Pick<ThreadRecord, 'id' | 'n' | 'title' | 'worktree'>): ThreadCardInfo {
   const card: ThreadCardInfo = { threadId: thread.id, n: thread.n, title: thread.title }
-  return thread.worktree === null ? card : { ...card, branch: thread.worktree.branch }
+  return thread.worktree === null || thread.worktree.removed || thread.worktree.restored
+    ? card : { ...card, branch: thread.worktree.branch }
 }
 
 /** A live session agent, reduced to what thread orchestration needs. */
@@ -54,6 +57,8 @@ export interface ThreadHost {
   createWorktree(mainSessionId: string, name: string): Promise<ThreadWorktree>
   /** Make `path` the thread's working directory. */
   enterDirectory(threadId: string, path: string): Promise<void>
+  directoryExists(path: string): boolean
+  isRunning(sessionId: string): boolean
   removeWorktree(worktree: ThreadWorktree): Promise<RemoveResult>
   /** Give a session a model without changing DSH's default for new sessions. */
   applyModel(sessionId: string, choice: ModelChoice): Promise<void>
@@ -110,6 +115,11 @@ export class ThreadManager {
   private readonly openings = new Map<string, Promise<unknown>>()
   /** Threads whose round ended but whose note is not queued yet; delivery counts them as running. */
   private readonly settling = new Set<string>()
+  /** DSH inserts its job notice immediately before waking an idle agent. */
+  private readonly jobNotices = new Map<string, { seq: number }>()
+  private readonly backgroundTurns = new Map<string, number>()
+  private readonly cleaning = new Set<string>()
+  private readonly restoring = new Map<string, Promise<void>>()
   /** Messages each non-thread session has received since the plugin loaded; the lead reminder follows it. */
   private readonly inboxCounts = new Map<string, number>()
 
@@ -131,7 +141,46 @@ export class ThreadManager {
   /** The live worktree a thread works in, if any (for its system prompt). */
   worktreeOf(sessionId: string): ThreadWorktree | null {
     const worktree = this.deps.store.thread(sessionId)?.worktree ?? null
-    return worktree === null || worktree.removed ? null : worktree
+    return worktree === null || worktree.removed || worktree.restored ? null : worktree
+  }
+
+  /** The saved destination, when this session needs the user to confirm a directory change. */
+  directoryRecovery(threadId: string): { folder: string; worktree: string } | null {
+    const thread = this.deps.store.thread(threadId)
+    const tree = thread?.worktree
+    if (thread === undefined || tree == null || tree.restored) return null
+    const worktree = worktreeFolder(tree)
+    if (!tree.removed && !this.cleaning.has(threadId) && this.deps.host.directoryExists(worktree)) return null
+    const folder = this.deps.store.projectOfMain(thread.mainSessionId)?.folder
+      ?? worktreeFolder({ path: tree.repositoryRoot, subdir: tree.subdir })
+    return { folder, worktree }
+  }
+
+  /** Only called by an explicit user action. Never enqueue the earlier instruction for replay. */
+  restoreDirectory(threadId: string): Promise<void> {
+    const pending = this.restoring.get(threadId)
+    if (pending !== undefined) return pending
+    const result = this.restoreDirectoryNow(threadId)
+    this.restoring.set(threadId, result)
+    return result.finally(() => { this.restoring.delete(threadId) })
+  }
+
+  private async restoreDirectoryNow(threadId: string): Promise<void> {
+    const { host, store, now } = this.deps
+    if (this.cleaning.has(threadId) || host.isRunning(threadId)) throw new ThreadError(msg().restoreDirectoryBusy)
+    const recovery = this.directoryRecovery(threadId)
+    if (recovery === null) return
+    try {
+      if (await host.resolve(threadId) === undefined) throw new Error(msg().threadNotFound)
+      if (host.isRunning(threadId)) throw new Error(msg().restoreDirectoryBusy)
+      await host.enterDirectory(threadId, recovery.folder)
+      const thread = store.thread(threadId)
+      if (thread?.worktree != null) {
+        await store.putThread({ ...thread, worktree: { ...thread.worktree, restored: true }, updatedAt: now() })
+      }
+    } catch (error) {
+      throw new ThreadError(msg().restoreDirectoryFailed(recovery.folder, error instanceof Error ? error.message : String(error)))
+    }
   }
 
   /**
@@ -160,11 +209,15 @@ export class ThreadManager {
   private opening<T>(mainSessionId: string, task: () => Promise<T>): Promise<T> {
     const previous = this.openings.get(mainSessionId) ?? Promise.resolve()
     const next = previous.then(task, task)
-    this.openings.set(mainSessionId, next.catch(() => undefined))
+    const tail = next.catch(() => undefined)
+    this.openings.set(mainSessionId, tail)
+    void tail.then(() => {
+      if (this.openings.get(mainSessionId) === tail) this.openings.delete(mainSessionId)
+    })
     return next
   }
 
-  private async openNow(mainSessionId: string, input: OpenInput): Promise<ThreadRecord> {
+  private async openNow(mainSessionId: string, input: OpenInput, proposalId: string | null = null): Promise<ThreadRecord> {
     const { store, host, config, now } = this.deps
     if (this.isThread(mainSessionId)) throw new ThreadError(msg().noNestedThreads)
     if (!this.isDispatcher(mainSessionId)) throw new ThreadError(msg().notAProject)
@@ -202,6 +255,7 @@ export class ThreadManager {
     let record: ThreadRecord = {
       id, mainSessionId, n, title, task,
       initiation: input.initiation,
+      proposalId,
       status: 'starting',
       resolved: false,
       archived: false,
@@ -270,6 +324,8 @@ export class ThreadManager {
     const at = this.deps.now()
     // Read again: the thread may have reported (and opened a round of its own) while we waited.
     const current = this.deps.store.thread(thread.id) ?? thread
+    const recovery = this.directoryRecovery(thread.id)
+    if (recovery !== null) throw new ThreadError(msg().restoreDirectoryFirst(n, recovery.folder))
     const next: ThreadRecord = current.round === null
       ? { ...current, status: 'running', round: 'dispatch', userMessages: [], roundStartSeq: agent.seq, roundStartedAt: at, resolved: false, reminder: null, stopped: false, late: false, updatedAt: at }
       // A round the thread's own late report opened becomes an ordinary task round.
@@ -302,17 +358,28 @@ export class ThreadManager {
     for (const main of store.mains()) {
       if (main.pendingNotes.length > 0) await this.flush(main.id)
     }
+    await this.pruneProposalHistory()
   }
 
   /**
    * A message entered a session's inbox. A user message in an idle thread starts a user-driven
-   * round; in any round, the user's words are kept for the report. Anything else that wakes an
-   * idle thread (DSH's own notices, such as a background job finishing) starts no round here: a
-   * stopped thread stays stopped through it, and any other thread opens a round only if it
-   * reports in that turn (recordReport).
+   * round; in any round, the user's words are kept for the report. An idle job notice only
+   * counts if DSH actually starts the agent, since an inject uses the same source kind.
    */
   async onInbox(sessionId: string, sourceKind: string, seq: number, text = ''): Promise<void> {
     if (!this.isThread(sessionId)) this.inboxCounts.set(sessionId, this.inboxCount(sessionId) + 1)
+    if (sourceKind === 'tool-jobs') {
+      const thread = this.deps.store.thread(sessionId)
+      if (thread?.status === 'idle' && thread.round === null && !thread.stopped && this.isDispatcher(thread.mainSessionId)) {
+        const notice = { seq }
+        this.jobNotices.set(sessionId, notice)
+        queueMicrotask(() => {
+          if (this.jobNotices.get(sessionId) === notice) this.jobNotices.delete(sessionId)
+        })
+      }
+    } else {
+      this.jobNotices.delete(sessionId)
+    }
     if (sourceKind !== 'user') return
     const thread = this.deps.store.thread(sessionId)
     if (thread === undefined) {
@@ -321,6 +388,7 @@ export class ThreadManager {
     }
     // A deleted project's thread is an ordinary conversation now: nothing to report.
     if (!this.isDispatcher(thread.mainSessionId)) return
+    if (this.directoryRecovery(sessionId) !== null) return
     const said = text.trim().length === 0 ? [] : [text.trim()]
     const at = this.deps.now()
     if (thread.round !== null) {
@@ -328,6 +396,13 @@ export class ThreadManager {
       return
     }
     await this.deps.store.putThread({ ...thread, status: 'running', round: 'user', userMessages: said, roundStartSeq: seq, roundStartedAt: at, resolved: false, reminder: null, stopped: false, late: false, updatedAt: at })
+  }
+
+  onRunning(sessionId: string): void {
+    const job = this.jobNotices.get(sessionId)
+    if (job === undefined) return
+    this.jobNotices.delete(sessionId)
+    this.backgroundTurns.set(sessionId, job.seq)
   }
 
   /** The user spoke in a main conversation: automatic wake-ups may start again. */
@@ -343,19 +418,26 @@ export class ThreadManager {
 
   /** A session went idle: settle a thread's round, or deliver notes held for a main conversation. */
   async onIdle(sessionId: string): Promise<void> {
+    const backgroundSeq = this.backgroundTurns.get(sessionId)
+    this.backgroundTurns.delete(sessionId)
     const thread = this.deps.store.thread(sessionId)
     if (thread === undefined) {
       if (this.deps.store.main(sessionId).pendingNotes.length > 0) await this.flush(sessionId)
       return
     }
     if (thread.round === null) {
-      if (thread.status === 'running') await this.deps.store.putThread({ ...thread, status: 'idle', updatedAt: this.deps.now() })
+      const stopped = backgroundSeq !== undefined && this.deps.host.stoppedByUser(sessionId, backgroundSeq)
+      if (thread.status === 'running' || stopped) {
+        await this.deps.store.putThread({ ...thread, status: 'idle', stopped: thread.stopped || stopped, updatedAt: this.deps.now() })
+      }
+      // An unreported background turn has nothing to send, but peers may have queued reports.
+      if (backgroundSeq !== undefined) await this.flush(thread.mainSessionId)
       return
     }
     // The user stopped the round (DSH's stop button in the thread, or ours): never remind it back to work.
     const stopped = this.deps.host.stoppedByUser(thread.id, thread.roundStartSeq ?? 0)
     // A task round that ended without thread_report: ask once, keep the round open.
-    if (!stopped && thread.round === 'dispatch' && thread.reminder === null && this.deps.config.reportReminder
+    if (!stopped && !thread.late && thread.round === 'dispatch' && thread.reminder === null && this.deps.config.reportReminder
       && currentReport(thread) === null && await this.remind(thread)) return
     // Until the note is queued, delivery must not mistake this thread for finished-and-reported:
     // another thread settling at the same moment would otherwise wake the main conversation alone.
@@ -438,54 +520,101 @@ export class ThreadManager {
       expiresAt,
     }))
     for (const record of records) await store.putProposal(record)
+    await this.pruneProposalHistory(mainSessionId)
     return records
   }
 
   /** Proposals still waiting for the user (pending) or for a free slot (queued). Expired ones are dropped. */
   proposals(mainSessionId: string): ProposalRecord[] {
-    const now = this.deps.now()
+    const now = Date.parse(this.deps.now())
     return this.deps.store.proposalsOf(mainSessionId)
-      .filter((p) => (p.state === 'pending' && p.expiresAt > now) || p.state === 'queued')
+      .filter((p) => (p.state === 'pending' && Date.parse(p.expiresAt) > now) || p.state === 'queued')
   }
 
   /** The user picked proposals: open as many as the running limit allows, queue the rest. */
-  async startProposals(mainSessionId: string, ids: readonly string[]): Promise<ProposalRecord[]> {
+  startProposals(mainSessionId: string, ids: readonly string[]): Promise<ProposalRecord[]> {
     const { store } = this.deps
-    for (const id of ids) {
-      const proposal = store.proposal(id)
-      if (proposal === undefined || proposal.mainSessionId !== mainSessionId || proposal.state !== 'pending') continue
-      await store.putProposal({ ...proposal, state: 'queued' })
-    }
-    await this.drainQueue(mainSessionId)
-    return ids.flatMap((id) => {
-      const proposal = store.proposal(id)
-      return proposal === undefined ? [] : [proposal]
+    return this.opening(mainSessionId, async () => {
+      if (!this.isDispatcher(mainSessionId)) return []
+      const now = Date.parse(this.deps.now())
+      const accepted: string[] = []
+      for (const id of new Set(ids)) {
+        const proposal = store.proposal(id)
+        if (proposal === undefined || proposal.mainSessionId !== mainSessionId || proposal.state === 'dismissed') continue
+        if (proposal.state === 'pending') {
+          if (!(Date.parse(proposal.expiresAt) > now)) continue
+          await store.putProposal({ ...proposal, state: 'queued' })
+        }
+        accepted.push(id)
+      }
+      if (accepted.length > 0) await this.drainQueueNow(mainSessionId)
+      return accepted.flatMap((id) => store.proposal(id) ?? [])
     })
   }
 
-  async dismissProposals(mainSessionId: string, ids: readonly string[]): Promise<void> {
-    for (const id of ids) {
-      const proposal = this.deps.store.proposal(id)
-      if (proposal === undefined || proposal.mainSessionId !== mainSessionId) continue
-      if (proposal.state === 'pending' || proposal.state === 'queued') await this.deps.store.putProposal({ ...proposal, state: 'dismissed' })
-    }
+  dismissProposals(mainSessionId: string, ids: readonly string[]): Promise<void> {
+    return this.opening(mainSessionId, async () => {
+      for (const id of ids) {
+        const proposal = this.deps.store.proposal(id)
+        if (proposal === undefined || proposal.mainSessionId !== mainSessionId) continue
+        if (proposal.state === 'pending' || proposal.state === 'queued') {
+          await this.deps.store.putProposal({ ...proposal, state: 'dismissed', settledAt: this.deps.now() })
+        }
+      }
+    })
   }
 
   /** Start queued proposals, oldest first, while there is room under `maxRunning`. */
   private drainQueue(mainSessionId: string): Promise<void> {
-    return this.opening(mainSessionId, async () => {
-      for (const proposal of this.deps.store.proposalsOf(mainSessionId)) {
-        if (proposal.state !== 'queued') continue
-        if (this.runningCount(mainSessionId) >= this.deps.config.maxRunning) return
-        try {
-          const thread = await this.openNow(mainSessionId, { title: proposal.title, task: proposal.task, initiation: 'proposal', worktree: proposal.worktree })
-          await this.deps.store.putProposal({ ...proposal, state: 'started', threadId: thread.id })
-        } catch (error) {
-          this.deps.warn(`dsh-threads: could not start proposal ${proposal.id}: ${String(error)}`)
-          await this.deps.store.putProposal({ ...proposal, state: 'dismissed' })
-        }
+    return this.opening(mainSessionId, () => this.drainQueueNow(mainSessionId))
+  }
+
+  private async drainQueueNow(mainSessionId: string): Promise<void> {
+    const linked = new Map(this.deps.store.threadsOf(mainSessionId).flatMap((thread) =>
+      thread.proposalId == null ? [] : [[thread.proposalId, thread]] as const))
+    for (const proposal of this.deps.store.proposalsOf(mainSessionId)) {
+      if (proposal.state !== 'queued') continue
+      const previous = linked.get(proposal.id)
+      if (previous !== undefined) {
+        if (previous.status === 'starting') continue
+        await this.deps.store.putProposal({ ...proposal,
+          state: previous.status === 'failed' ? 'dismissed' : 'started', threadId: previous.id, settledAt: this.deps.now() })
+        continue
       }
-    })
+      if (this.runningCount(mainSessionId) >= this.deps.config.maxRunning) return
+      let thread: ThreadRecord
+      try {
+        thread = await this.openNow(mainSessionId, { title: proposal.title, task: proposal.task, initiation: 'proposal', worktree: proposal.worktree }, proposal.id)
+      } catch (error) {
+        this.deps.warn(`dsh-threads: could not start proposal ${proposal.id}: ${String(error)}`)
+        await this.deps.store.putProposal({ ...proposal, state: 'dismissed', settledAt: this.deps.now() })
+        continue
+      }
+      await this.deps.store.putProposal({ ...proposal, state: 'started', threadId: thread.id, settledAt: this.deps.now() })
+    }
+  }
+
+  /** Bound writes to the single-file domain. Queued work and links to existing threads are kept. */
+  private async pruneProposalHistory(mainSessionId?: string): Promise<void> {
+    const { store, now, warn } = this.deps
+    const cutoff = Date.parse(now()) - PROPOSAL_HISTORY_MS
+    const linked = new Set(store.threads().flatMap((thread) => thread.proposalId ?? []))
+    const safeToRemove = (p: ProposalRecord) => p.state !== 'queued'
+      && !linked.has(p.id)
+      && (p.threadId === null || store.thread(p.threadId) === undefined)
+      && Date.parse(p.expiresAt) <= cutoff && (p.settledAt == null || Date.parse(p.settledAt) <= cutoff)
+    const proposals = mainSessionId === undefined ? store.proposals() : store.proposalsOf(mainSessionId)
+    for (const candidate of proposals.filter(safeToRemove).slice(0, PROPOSAL_PRUNE_BATCH)) {
+      try {
+        await this.opening(candidate.mainSessionId, async () => {
+          const current = store.proposal(candidate.id)
+          if (current !== undefined && safeToRemove(current)) await store.removeProposal(current.id)
+        })
+      } catch (error) {
+        warn(`dsh-threads: could not prune proposal ${candidate.id}: ${String(error)}`)
+        return
+      }
+    }
   }
 
   /** "标记已解决 / 重新打开" from the thread pane. A resolved thread's composer is locked in the UI. */
@@ -566,14 +695,15 @@ export class ThreadManager {
     const seq = store.thread(threadId)?.round === null ? (await host.resolve(threadId))?.seq : undefined
     const thread = store.thread(threadId)
     if (thread === undefined) throw new ThreadError(msg().reportFromThreadsOnly)
+    if (thread.stopped && thread.round === null) throw new ThreadError(msg().reportAfterStop)
     const report = normalizeReport(input, config.summaryMaxChars, now())
     // A deleted project's thread is an ordinary conversation: there is nobody to deliver to.
-    const late = thread.round === null && thread.status !== 'failed' && thread.status !== 'starting' && !thread.stopped && this.isDispatcher(thread.mainSessionId)
+    const late = thread.round === null && thread.status !== 'failed' && thread.status !== 'starting' && this.isDispatcher(thread.mainSessionId)
     await store.putThread(late
       ? {
           ...thread,
           status: 'running', round: thread.lastRound ?? 'dispatch', late: true, userMessages: [], reminder: null,
-          roundStartSeq: seq ?? thread.roundStartSeq, roundStartedAt: report.at,
+          roundStartSeq: this.backgroundTurns.get(threadId) ?? seq ?? thread.roundStartSeq, roundStartedAt: report.at,
           lastReport: report, updatedAt: report.at,
         }
       : { ...thread, lastReport: report, updatedAt: report.at })
@@ -587,8 +717,9 @@ export class ThreadManager {
       if (main.pendingNotes.length === 0) return
       const agent = await this.deps.host.resolve(mainSessionId)
       if (agent === undefined) return
-      const settling = this.deps.store.threadsOf(mainSessionId).filter((t) => this.settling.has(t.id)).length
-      const { record } = flushNotes(main, agent, this.runningCount(mainSessionId) + settling, this.deps.config.maxAutoWakes)
+      const active = this.deps.store.threadsOf(mainSessionId)
+        .filter((t) => t.status === 'starting' || t.status === 'running' || this.settling.has(t.id) || this.backgroundTurns.has(t.id)).length
+      const { record } = flushNotes(main, agent, active, this.deps.config.maxAutoWakes)
       await this.deps.store.putMain(record)
     })
   }
@@ -605,28 +736,36 @@ export class ThreadManager {
 
   /** Worktrees `/thread cleanup` would remove: threads of this main conversation that are not running. */
   cleanupCandidates(mainSessionId: string): ThreadRecord[] {
-    return this.deps.store.threadsOf(mainSessionId)
-      .filter((t) => t.worktree !== null && !t.worktree.removed && t.status !== 'running' && t.status !== 'starting')
+    return this.deps.store.threadsOf(mainSessionId).filter((t) => this.canClean(t))
+  }
+
+  private canClean(thread: ThreadRecord): thread is ThreadRecord & { worktree: ThreadWorktree } {
+    return thread.worktree !== null && !thread.worktree.removed && thread.status !== 'running' && thread.status !== 'starting'
+      && !this.cleaning.has(thread.id) && !this.restoring.has(thread.id) && !this.deps.host.isRunning(thread.id)
   }
 
   /** `/thread cleanup confirm`: remove those worktrees (never forced) and say what happened to each. */
   async cleanupWorktrees(mainSessionId: string): Promise<string[]> {
     const lines: string[] = []
-    for (const thread of this.cleanupCandidates(mainSessionId)) {
-      const worktree = thread.worktree as ThreadWorktree
-      let result: RemoveResult
+    for (const candidate of this.cleanupCandidates(mainSessionId)) {
+      const thread = this.deps.store.thread(candidate.id)
+      if (thread === undefined || !this.canClean(thread)) continue
+      const { worktree } = thread
+      this.cleaning.add(thread.id)
       try {
-        result = await this.deps.host.removeWorktree(worktree)
+        const result = await this.deps.host.removeWorktree(worktree)
+        if (result.outcome === 'dirty') {
+          lines.push(msg().cleanupDirty(thread.n, worktree.path))
+          continue
+        }
+        const latest = this.deps.store.thread(thread.id) ?? thread
+        await this.deps.store.putThread({ ...latest, worktree: { ...worktree, removed: true }, updatedAt: this.deps.now() })
+        lines.push(msg().cleanupRemoved(thread.n, worktree.branch, result.branchKept))
       } catch (error) {
         lines.push(msg().cleanupFailed(thread.n, error instanceof Error ? error.message : String(error)))
-        continue
+      } finally {
+        this.cleaning.delete(thread.id)
       }
-      if (result.outcome === 'dirty') {
-        lines.push(msg().cleanupDirty(thread.n, worktree.path))
-        continue
-      }
-      await this.deps.store.putThread({ ...thread, worktree: { ...worktree, removed: true }, updatedAt: this.deps.now() })
-      lines.push(msg().cleanupRemoved(thread.n, worktree.branch, result.branchKept))
     }
     return lines
   }

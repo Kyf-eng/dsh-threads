@@ -19,6 +19,7 @@ import { type ReactNode, useEffect, useState } from 'react'
 import { callHost, type NotifyLevel, refreshProjects, type ProjectView } from './api.ts'
 import { BellIcon } from './icons.tsx'
 import type { Translate } from './locale.ts'
+import { requestNotificationPermission } from './notify.ts'
 import { ProjectSettings } from './ProjectSettings.tsx'
 import { threadsRevision } from './threads.ts'
 
@@ -61,7 +62,10 @@ export function useProjectActions({ projects, t, pinSession, afterArchive }: {
       await callHost('projects.pin', { id: project.id, pinned: !project.pinned })
       await pinSession(project.mainSessionId, !project.pinned).catch(() => {})
     }),
-    setNotify: (project, notify) => run(() => callHost('projects.update', { id: project.id, notify })),
+    setNotify: (project, notify) => {
+      requestNotificationPermission(notify)
+      return run(() => callHost('projects.update', { id: project.id, notify }))
+    },
     openSettings: (project) => setSettingsId(project.id),
     toggleArchive: (project) => run(async () => {
       await callHost(project.archived ? 'projects.unarchive' : 'projects.archive', { id: project.id })

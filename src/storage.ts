@@ -21,6 +21,7 @@ const threadSchema = z.object({
   title: z.string(),
   task: z.string(),
   initiation: z.enum(['user_asked', 'offer', 'proposal']),
+  proposalId: z.string().nullable().default(null),
   status: z.enum(['starting', 'running', 'idle', 'failed']),
   resolved: z.boolean().default(false),
   archived: z.boolean().default(false),
@@ -37,6 +38,7 @@ const threadSchema = z.object({
     baseCommit: z.string(),
     repositoryRoot: z.string(),
     removed: z.boolean().default(false),
+    restored: z.boolean().default(false),
   }).nullable().default(null),
   reminder: z.object({ fallback: z.string().nullable() }).nullable().default(null),
   stopped: z.boolean().default(false),
@@ -73,6 +75,7 @@ const proposalSchema = z.object({
   threadId: z.string().nullable(),
   createdAt: z.string(),
   expiresAt: z.string(),
+  settledAt: z.string().nullable().default(null),
 })
 
 const modelSchema = z.object({ provider: z.string(), model: z.string(), reasoningEffort: z.string().optional() })
@@ -88,6 +91,7 @@ const projectSchema = z.object({
   icon: z.string().default('folder'),
   goal: z.string().default(''),
   archived: z.boolean().default(false),
+  archivedSessionIds: z.array(z.string()).nullable().default(null),
   notify: z.enum(['all', 'attention', 'waiting', 'none']).default('attention'),
   mainModel: modelSchema.nullable().default(null),
   threadModel: modelSchema.nullable().default(null),
@@ -129,8 +133,10 @@ export async function openStore(storageDomain: DomainFacility): Promise<OpenedSt
   const values = <V>(table: { entries(): IterableIterator<[string, V]> }) => [...table.entries()].map(([, record]) => record)
   return {
     proposal: (id) => proposals.get(id),
+    proposals: () => values(proposals),
     proposalsOf: (mainSessionId) => values(proposals).filter((p) => p.mainSessionId === mainSessionId).sort(byCreated),
     putProposal: (record) => proposals.put(record.id, record),
+    removeProposal: async (id) => { await proposals.delete(id) },
     thread: (id) => threads.get(id),
     threads: () => values(threads),
     threadsOf: (mainSessionId) => values(threads).filter((t) => t.mainSessionId === mainSessionId).sort(byNumber),

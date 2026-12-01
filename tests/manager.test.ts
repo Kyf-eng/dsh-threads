@@ -723,6 +723,48 @@ describe('worktrees', () => {
     await t.manager.startProposals('main', [p!.id])
     expect(t.store.thread('session-2')?.worktree?.branch).toBe('dsh-threads/1-2')
   })
+
+  it('requires explicit restoration after cleanup and keeps the earlier branch in historical cards', async () => {
+    const t = setup()
+    const thread = await t.manager.open('main', { title: 'a', task: 'a', initiation: 'user_asked', worktree: true })
+    const agent = t.agents.get(thread.id)!
+    await t.manager.recordReport(thread.id, { status: 'done', summary: 'old report', changedFiles: [], decisions: [] })
+    await t.manager.onIdle(thread.id)
+    await t.manager.cleanupWorktrees('main')
+    expect(t.manager.directoryRecovery(thread.id)?.folder).toBe('/tmp/p')
+    await expect(t.manager.reply('main', thread.n, 'do more')).rejects.toThrow('/tmp/p')
+    await t.manager.onInbox(thread.id, 'user', 5, 'do more')
+    expect(t.store.thread(thread.id)?.round).toBeNull()
+    expect(agent.followups).toHaveLength(1)
+    expect(t.entered).toHaveLength(1)
+
+    t.missingDirectories.add('/tmp/p')
+    await expect(t.manager.restoreDirectory(thread.id)).rejects.toThrow('working directory not found')
+    await expect(t.manager.reply('main', thread.n, 'do more')).rejects.toBeInstanceOf(ThreadError)
+    t.missingDirectories.clear()
+    await Promise.all([t.manager.restoreDirectory(thread.id), t.manager.restoreDirectory(thread.id)])
+    expect(t.entered.at(-1)).toBe(`${thread.id}:/tmp/p`)
+    expect(t.entered).toHaveLength(2)
+    expect(t.manager.directoryRecovery(thread.id)).toBeNull()
+    await t.manager.reply('main', thread.n, 'do more')
+    expect(agent.metas[0]?.threads[0]?.branch).toBe(thread.worktree?.branch)
+    expect(agent.metas[1]?.threads[0]?.branch).toBeUndefined()
+    await t.manager.recordReport(thread.id, { status: 'done', summary: 'new report', changedFiles: [], decisions: [] })
+    await t.manager.onIdle(thread.id)
+    expect(t.main.followups[0]).toContain(thread.worktree?.branch)
+    expect(t.main.followups[1]).not.toContain(thread.worktree?.branch)
+    expect(t.main.metas[1]?.threads[0]?.branch).toBeUndefined()
+    expect(t.store.thread(thread.id)?.worktree).toMatchObject({ removed: true, restored: true, branch: thread.worktree?.branch })
+  })
+
+  it('also guards a worktree folder removed outside the plugin', async () => {
+    const t = setup()
+    const thread = await t.manager.open('main', { title: 'a', task: 'a', initiation: 'user_asked', worktree: true })
+    await t.manager.onIdle(thread.id)
+    t.missingDirectories.add(thread.worktree!.path)
+    expect(t.manager.directoryRecovery(thread.id)).toEqual({ folder: '/tmp/p', worktree: thread.worktree!.path })
+    await expect(t.manager.reply('main', thread.n, 'do more')).rejects.toBeInstanceOf(ThreadError)
+  })
 })
 
 describe('ThreadManager.recover', () => {

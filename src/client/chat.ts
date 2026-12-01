@@ -139,7 +139,7 @@ export const openedDefinition = {
 /** `/thread stop <n>`, `/thread cleanup [confirm]` and a bare `/thread` open no thread. */
 export function opensThread(args: unknown): boolean {
   const text = typeof args === 'string' ? args.trim() : ''
-  return text.length > 0 && !/^(stop|cleanup)(\s|$)/.test(text)
+  return text.length > 0 && !/^(stop|cleanup|restore)(\s|$)/.test(text)
 }
 
 /** The thread number in `/thread`'s own success reply (src/messages.ts `commandOpened`). */

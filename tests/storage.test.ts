@@ -27,7 +27,7 @@ describe('stored records from earlier versions', () => {
       id: 'session-1', mainSessionId: 'm', n: 1, title: 'a', task: 'x', initiation: 'proposal', status: 'running', resolved: false,
       round: 'dispatch', roundStartSeq: 0, roundStartedAt: null, lastReport: null, error: null, worktree, createdAt: '', updatedAt: '',
     }
-    expect((table('threads').parse(thread) as { worktree: unknown }).worktree).toEqual({ ...worktree, subdir: '' })
+    expect((table('threads').parse(thread) as { worktree: unknown }).worktree).toEqual({ ...worktree, subdir: '', restored: false })
   })
 
   it('reads an M1 main record and its notes, without cards', () => {

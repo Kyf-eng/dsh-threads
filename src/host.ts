@@ -6,6 +6,7 @@ import { boundContextSummary, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { finalAssistantOutput } from '@deepseek-ai/dsh-subagent'
 import { randomUUID } from 'node:crypto'
+import { statSync } from 'node:fs'
 import type { ThreadAgent, ThreadHost } from './manager.ts'
 import type { ProjectHost, TokenBuckets, WorkspaceInfo } from './projects.ts'
 import { msg } from './messages.ts'
@@ -201,6 +202,15 @@ export function createHost(ctx: Context): ThreadHost & ProjectHost & ReplyHost {
       if (agent === undefined || directories === undefined) throw new Error(msg().cannotEnter(threadId, path))
       await directories.set(agent, path)
     },
+
+    directoryExists: (path) => {
+      try {
+        return statSync(path, { throwIfNoEntry: false })?.isDirectory() === true
+      } catch {
+        return false
+      }
+    },
+    isRunning: (id) => live(id)?.status === 'running',
 
     removeWorktree: (worktree) => removeWorktree(systemGit, worktree),
 

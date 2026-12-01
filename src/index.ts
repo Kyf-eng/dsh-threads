@@ -53,6 +53,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     const text = textOf(message.content as { type: string; text?: string }[] | undefined) ?? ''
     manager.onInbox(agent.id, message.source.kind, Number(agent.session.seq), text).catch(fail)
   })
+  // Reject before admitting any model step, including direct input and automatic wakes.
+  ctx.on('agent/pre-step', ({ agent }, next) => manager.directoryRecovery(agent.id) === null
+    ? next() : Promise.resolve({ kind: 'reject' }))
 
   installPerAgent(ctx, manager, projects, config)
   registerThreadCommand(ctx, manager, pkg.name)

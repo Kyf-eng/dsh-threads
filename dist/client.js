@@ -214,7 +214,7 @@ const openedDefinition = {
 /** `/thread stop <n>`, `/thread cleanup [confirm]` and a bare `/thread` open no thread. */
 function opensThread(args) {
 	const text = typeof args === "string" ? args.trim() : "";
-	return text.length > 0 && !/^(stop|cleanup)(\s|$)/.test(text);
+	return text.length > 0 && !/^(stop|cleanup|restore)(\s|$)/.test(text);
 }
 /** The thread number in `/thread`'s own success reply (src/messages.ts `commandOpened`). */
 function openedNumber(text) {
@@ -1165,6 +1165,80 @@ function ProposalsDock({ sessionId, useSessionStatus, t }) {
 		]
 	});
 }
+// src/client/RestoreDirectoryDock.tsx
+function RestoreDirectoryDock({ sessionId, useSessionStatus, t }) {
+	return sessionId === void 0 ? null : /* @__PURE__ */ (0, react_jsx_runtime.jsx)(DirectoryRecovery, {
+		sessionId,
+		useSessionStatus,
+		t
+	}, sessionId);
+}
+function DirectoryRecovery({ sessionId, useSessionStatus, t }) {
+	const running = useSessionStatus((statuses) => statuses.get(sessionId)?.running === true);
+	const revision = useThreadsRevision();
+	const recovery = useHostValue("threads.directory", { id: sessionId }, [
+		sessionId,
+		running,
+		revision
+	]);
+	if (recovery == null) return null;
+	return /* @__PURE__ */ (0, react_jsx_runtime.jsx)(RestoreDirectoryCard, {
+		sessionId,
+		folder: recovery.folder,
+		running,
+		t
+	});
+}
+function RestoreDirectoryCard({ sessionId, folder, running, t }) {
+	const [busy, setBusy] = (0, react.useState)(false);
+	const [error, setError] = (0, react.useState)(null);
+	const restore = async () => {
+		if (busy) return;
+		setBusy(true);
+		setError(null);
+		try {
+			await callHost("threads.restoreDirectory", { id: sessionId });
+			threadsRevision.bump();
+		} catch (failure) {
+			setError(failure instanceof Error ? failure.message : String(failure));
+		} finally {
+			setBusy(false);
+		}
+	};
+	return /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+		className: "dsht-card dsht-proposals",
+		children: [
+			/* @__PURE__ */ (0, react_jsx_runtime.jsx)(CardHead, { children: t("directory.unavailable") }),
+			/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+				className: "dsht-proposal-list",
+				children: [
+					/* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", { children: t("directory.hint") }),
+					/* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+						className: "dsht-mono",
+						style: { overflowWrap: "anywhere" },
+						children: folder
+					}),
+					error === null ? null : /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+						className: "dsht-error",
+						role: "alert",
+						children: error
+					})
+				]
+			}),
+			/* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+				className: "dsht-card-foot",
+				children: /* @__PURE__ */ (0, react_jsx_runtime.jsx)(Pill, {
+					primary: true,
+					disabled: busy || running,
+					onClick: () => {
+						restore();
+					},
+					children: t("directory.switch")
+				})
+			})
+		]
+	});
+}
 // src/client/ThreadCards.tsx
 const STATUS_KEYS = {
 	done: "status.done",
@@ -1264,7 +1338,7 @@ function OpenedItem({ card, thread, live, t, openThread }) {
 		state,
 		status,
 		files: state === "running" ? void 0 : report?.changedFiles.slice(0, 2),
-		branch: thread?.worktree?.branch ?? card.branch,
+		branch: thread === void 0 ? card.branch : thread.worktree?.removed ? void 0 : thread.worktree?.branch,
 		openLabel: t("card.open"),
 		onOpen: () => openThread(card.threadId)
 	});
@@ -1372,6 +1446,9 @@ const zh = {
 	"delete.confirm": "删除",
 	"common.cancel": "取消",
 	"common.close": "关闭",
+	"directory.unavailable": "此讨论串的 worktree 已不可用",
+	"directory.switch": "切回项目目录",
+	"directory.hint": "确认后可在下方目录继续。请重新发送此前未执行的消息。",
 	"new.title": "新建项目",
 	"new.name": "名称",
 	"new.namePlaceholder": "例如：Vetoarc",
@@ -1530,6 +1607,9 @@ const en = {
 	"delete.confirm": "Delete",
 	"common.cancel": "Cancel",
 	"common.close": "Close",
+	"directory.unavailable": "This thread’s worktree is unavailable",
+	"directory.switch": "Switch to project folder",
+	"directory.hint": "Confirm to continue working in the folder below, then resend any message that did not run.",
 	"new.title": "New project",
 	"new.name": "Name",
 	"new.namePlaceholder": "e.g. Vetoarc",
@@ -4230,6 +4310,13 @@ function apply(root) {
 			openThread
 		})
 	}, TurnThreadsCard));
+	ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({
+		name: "conversation.input.dock",
+		id: "dsh-threads-directory",
+		order: 14,
+		locale: NS,
+		inject: (sessionId) => ({ sessionId })
+	}, RestoreDirectoryDock));
 	ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({
 		name: "conversation.input.dock",
 		id: "dsh-threads-proposals",

@@ -83,7 +83,7 @@ export type ThreadSummary = Pick<ThreadRecord, 'id' | 'mainSessionId' | 'n' | 't
 
 export function summarize(thread: ThreadRecord): ThreadSummary {
   const { id, mainSessionId, n, title, status, resolved, archived, initiation, lastReport, stopped, error, createdAt, updatedAt } = thread
-  const worktree = thread.worktree === null ? null : { branch: thread.worktree.branch, path: thread.worktree.path, removed: thread.worktree.removed }
+  const worktree = thread.worktree === null ? null : { branch: thread.worktree.branch, path: thread.worktree.path, removed: thread.worktree.removed || thread.worktree.restored === true }
   return { id, mainSessionId, n, title, status, resolved, archived, initiation, lastReport, stopped, error, worktree, createdAt, updatedAt }
 }
 
@@ -158,6 +158,11 @@ export function apiHandlers(deps: {
     'threads.resolve': async (payload) => summarize(await manager.setResolved(parse(idInput, payload).id, true)),
     'threads.reopen': async (payload) => summarize(await manager.setResolved(parse(idInput, payload).id, false)),
     'threads.stop': async (payload) => summarize(await manager.stop(parse(idInput, payload).id)),
+    'threads.directory': (payload) => manager.directoryRecovery(parse(idInput, payload).id),
+    'threads.restoreDirectory': async (payload) => {
+      await manager.restoreDirectory(parse(idInput, payload).id)
+      return { ok: true }
+    },
     'threads.archive': async (payload) => summarize(await manager.setArchived(parse(idInput, payload).id, true)),
     'threads.unarchive': async (payload) => summarize(await manager.setArchived(parse(idInput, payload).id, false)),
     /** Ids of every resolved thread; the client locks their composers. */

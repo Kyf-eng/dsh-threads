@@ -12,6 +12,7 @@ import { ProjectsIcon } from './icons.tsx'
 import { syncKinds } from './kinds.ts'
 import { startNotifications } from './notify.ts'
 import { ProposalsDock } from './ProposalsDock.tsx'
+import { RestoreDirectoryDock } from './RestoreDirectoryDock.tsx'
 import { CommandThreadCard, NoticeCard, TurnThreadsCard } from './ThreadCards.tsx'
 import { en, NS, type Translate, zh } from './locale.ts'
 import { MakeProjectMenuItem } from './MakeProjectMenuItem.tsx'
@@ -233,6 +234,10 @@ export function apply(root: Context): void {
   ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register(
     { name: 'conversation.chat.turnTail', id: OPENED_KEY, order: 25, locale: NS, inject: (sessionId: string) => ({ sessionId, openThread }) },
     TurnThreadsCard as ComponentType<never>,
+  ))
+  ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
+    { name: 'conversation.input.dock', id: 'dsh-threads-directory', order: 14, locale: NS, inject: (sessionId: string) => ({ sessionId }) },
+    RestoreDirectoryDock as ComponentType<never>,
   ))
   ctx.slots.inject('conversation.input.dock', () => ctx.slots.register(
     { name: 'conversation.input.dock', id: 'dsh-threads-proposals', order: 15, locale: NS, inject: (sessionId: string) => ({ sessionId }) },

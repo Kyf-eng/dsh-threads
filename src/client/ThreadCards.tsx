@@ -110,7 +110,8 @@ function OpenedItem({ card, thread, live, t, openThread }: {
     // Compact, like Claude's inline thread cards.
     <ThreadItem compact n={card.n} title={card.title} state={state} status={status}
       files={state === 'running' ? undefined : report?.changedFiles.slice(0, 2)}
-      branch={thread?.worktree?.branch ?? card.branch} openLabel={t('card.open')} onOpen={() => openThread(card.threadId)} />
+      branch={thread === undefined ? card.branch : thread.worktree?.removed ? undefined : thread.worktree?.branch}
+      openLabel={t('card.open')} onOpen={() => openThread(card.threadId)} />
   )
 }
 

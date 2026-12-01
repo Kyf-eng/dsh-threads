@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { isAbsolute, join } from "node:path";
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import z$1 from "@deepseek-ai/schemastery";
@@ -46,6 +46,12 @@ const zh = {
 	reportFromThreadsOnly: "只有讨论串会话能调用 thread_report。",
 	reportAfterStop: "没有记录这份回报：用户已经停止了这个讨论串，主对话那边它保持“已停止”。不要继续这项任务，也不要再调用工具；用一两句话结束回复，等用户在这里发话或主对话追加指令。",
 	cleanupFailed: (n, reason) => `#${n}：删除失败（${reason}）`,
+	restoreDirectoryBusy: "请等讨论串或 worktree 清理结束后再恢复目录。",
+	restoreDirectoryFirst: (n, folder) => `讨论串 #${n} 的 worktree 已不可用。请让用户在该讨论串确认切回项目目录 ${folder}，再重试发送。`,
+	restoreDirectoryFailed: (folder, reason) => `无法切回项目目录 ${folder}：${reason}。可以重试。`,
+	restoreDirectoryConfirm: (folder) => `worktree 已不可用。运行 /thread restore confirm 确认切回 ${folder}，然后重新发送消息。`,
+	restoreDirectoryDone: (folder) => `已切回 ${folder}。现在可以重新发送消息。`,
+	restoreDirectoryNone: "当前讨论串无需恢复工作目录。",
 	cleanupDirty: (n, path) => `#${n}：${path} 里有没提交的改动，没删；先提交或丢弃。`,
 	cleanupRemoved: (n, branch, kept) => `#${n}：已删除 worktree，${kept ? `分支 ${branch} 还有没合并的提交，保留` : `分支 ${branch} 已合并，一并删除`}。`,
 	noSuchThread: (n) => `没有讨论串 #${n}。`,
@@ -164,6 +170,12 @@ const en = {
 	reportFromThreadsOnly: "Only thread sessions can call thread_report.",
 	reportAfterStop: "This report was not recorded: the user stopped this thread, and it stays \"stopped\" for the main conversation. Do not continue the task and call no more tools; end your reply in a sentence or two and wait for the user to write here or for a follow-up from the main conversation.",
 	cleanupFailed: (n, reason) => `#${n}: removal failed (${reason})`,
+	restoreDirectoryBusy: "Wait for the thread or worktree cleanup to finish before restoring the directory.",
+	restoreDirectoryFirst: (n, folder) => `The worktree for thread #${n} is unavailable. Ask the user to confirm switching back to ${folder} in that thread, then retry sending.`,
+	restoreDirectoryFailed: (folder, reason) => `Could not switch back to the project folder ${folder}: ${reason}. You can retry.`,
+	restoreDirectoryConfirm: (folder) => `The worktree is unavailable. Run /thread restore confirm to switch back to ${folder}, then resend your message.`,
+	restoreDirectoryDone: (folder) => `Switched back to ${folder}. You can resend your message now.`,
+	restoreDirectoryNone: "This thread does not need to restore its working directory.",
 	cleanupDirty: (n, path) => `#${n}: ${path} has uncommitted changes, so it was kept; commit or discard them first.`,
 	cleanupRemoved: (n, branch, kept) => `#${n}: worktree removed; ${kept ? `branch ${branch} has unmerged commits and was kept` : `branch ${branch} was merged and was deleted too`}.`,
 	noSuchThread: (n) => `No thread #${n}.`,
@@ -320,7 +332,7 @@ function composeNote(thread, report, fallbackText, maxChars, options = {}) {
 	const lines = [m.noteHeader(thread.n, thread.title, status)];
 	if (options.stopped === true) lines.push(m.noteStopped);
 	if (options.late === true) lines.push(m.noteLate);
-	if (thread.worktree != null) lines.push(m.noteBranch(thread.worktree.branch));
+	if (thread.worktree != null && !thread.worktree.removed && !thread.worktree.restored) lines.push(m.noteBranch(thread.worktree.branch));
 	const said = (thread.userMessages ?? []).map((text) => m.quote(truncate(plainLine(text), USER_WORDS_MAX))).join(" ");
 	if (said.length > 0) lines.push(thread.round === "user" ? m.noteUserRound(said) : m.noteUserSaid(said));
 	if (report !== null) {
@@ -696,7 +708,7 @@ function summarize(thread) {
 		worktree: thread.worktree === null ? null : {
 			branch: thread.worktree.branch,
 			path: thread.worktree.path,
-			removed: thread.worktree.removed
+			removed: thread.worktree.removed || thread.worktree.restored === true
 		},
 		createdAt,
 		updatedAt
@@ -773,6 +785,11 @@ function apiHandlers(deps) {
 		"threads.resolve": async (payload) => summarize(await manager.setResolved(parse(idInput, payload).id, true)),
 		"threads.reopen": async (payload) => summarize(await manager.setResolved(parse(idInput, payload).id, false)),
 		"threads.stop": async (payload) => summarize(await manager.stop(parse(idInput, payload).id)),
+		"threads.directory": (payload) => manager.directoryRecovery(parse(idInput, payload).id),
+		"threads.restoreDirectory": async (payload) => {
+			await manager.restoreDirectory(parse(idInput, payload).id);
+			return { ok: true };
+		},
 		"threads.archive": async (payload) => summarize(await manager.setArchived(parse(idInput, payload).id, true)),
 		"threads.unarchive": async (payload) => summarize(await manager.setArchived(parse(idInput, payload).id, false)),
 		/** Ids of every resolved thread; the client locks their composers. */
@@ -1096,7 +1113,7 @@ function cardOf(thread) {
 		n: thread.n,
 		title: thread.title
 	};
-	return thread.worktree === null ? card : {
+	return thread.worktree === null || thread.worktree.removed || thread.worktree.restored ? card : {
 		...card,
 		branch: thread.worktree.branch
 	};
@@ -1148,6 +1165,8 @@ var ThreadManager = class {
 	/** DSH inserts its job notice immediately before waking an idle agent. */
 	jobNotices = /* @__PURE__ */ new Map();
 	backgroundTurns = /* @__PURE__ */ new Map();
+	cleaning = /* @__PURE__ */ new Set();
+	restoring = /* @__PURE__ */ new Map();
 	/** Messages each non-thread session has received since the plugin loaded; the lead reminder follows it. */
 	inboxCounts = /* @__PURE__ */ new Map();
 	constructor(deps) {
@@ -1167,7 +1186,54 @@ var ThreadManager = class {
 	/** The live worktree a thread works in, if any (for its system prompt). */
 	worktreeOf(sessionId) {
 		const worktree = this.deps.store.thread(sessionId)?.worktree ?? null;
-		return worktree === null || worktree.removed ? null : worktree;
+		return worktree === null || worktree.removed || worktree.restored ? null : worktree;
+	}
+	/** The saved destination, when this session needs the user to confirm a directory change. */
+	directoryRecovery(threadId) {
+		const thread = this.deps.store.thread(threadId);
+		const tree = thread?.worktree;
+		if (thread === void 0 || tree == null || tree.restored) return null;
+		const worktree = worktreeFolder(tree);
+		if (!tree.removed && !this.cleaning.has(threadId) && this.deps.host.directoryExists(worktree)) return null;
+		return {
+			folder: this.deps.store.projectOfMain(thread.mainSessionId)?.folder ?? worktreeFolder({
+				path: tree.repositoryRoot,
+				subdir: tree.subdir
+			}),
+			worktree
+		};
+	}
+	/** Only called by an explicit user action. Never enqueue the earlier instruction for replay. */
+	restoreDirectory(threadId) {
+		const pending = this.restoring.get(threadId);
+		if (pending !== void 0) return pending;
+		const result = this.restoreDirectoryNow(threadId);
+		this.restoring.set(threadId, result);
+		return result.finally(() => {
+			this.restoring.delete(threadId);
+		});
+	}
+	async restoreDirectoryNow(threadId) {
+		const { host, store, now } = this.deps;
+		if (this.cleaning.has(threadId) || host.isRunning(threadId)) throw new ThreadError(msg().restoreDirectoryBusy);
+		const recovery = this.directoryRecovery(threadId);
+		if (recovery === null) return;
+		try {
+			if (await host.resolve(threadId) === void 0) throw new Error(msg().threadNotFound);
+			if (host.isRunning(threadId)) throw new Error(msg().restoreDirectoryBusy);
+			await host.enterDirectory(threadId, recovery.folder);
+			const thread = store.thread(threadId);
+			if (thread?.worktree != null) await store.putThread({
+				...thread,
+				worktree: {
+					...thread.worktree,
+					restored: true
+				},
+				updatedAt: now()
+			});
+		} catch (error) {
+			throw new ThreadError(msg().restoreDirectoryFailed(recovery.folder, error instanceof Error ? error.message : String(error)));
+		}
 	}
 	/**
 	* How many messages (the user's, or our reports) a main conversation has received since the
@@ -1313,6 +1379,8 @@ var ThreadManager = class {
 		if (agent === void 0) throw new ThreadError(msg().unreachable(n));
 		const at = this.deps.now();
 		const current = this.deps.store.thread(thread.id) ?? thread;
+		const recovery = this.directoryRecovery(thread.id);
+		if (recovery !== null) throw new ThreadError(msg().restoreDirectoryFirst(n, recovery.folder));
 		const next = current.round === null ? {
 			...current,
 			status: "running",
@@ -1399,6 +1467,7 @@ var ThreadManager = class {
 			return;
 		}
 		if (!this.isDispatcher(thread.mainSessionId)) return;
+		if (this.directoryRecovery(sessionId) !== null) return;
 		const said = text.trim().length === 0 ? [] : [text.trim()];
 		const at = this.deps.now();
 		if (thread.round !== null) {
@@ -1736,33 +1805,40 @@ var ThreadManager = class {
 	}
 	/** Worktrees `/thread cleanup` would remove: threads of this main conversation that are not running. */
 	cleanupCandidates(mainSessionId) {
-		return this.deps.store.threadsOf(mainSessionId).filter((t) => t.worktree !== null && !t.worktree.removed && t.status !== "running" && t.status !== "starting");
+		return this.deps.store.threadsOf(mainSessionId).filter((t) => this.canClean(t));
+	}
+	canClean(thread) {
+		return thread.worktree !== null && !thread.worktree.removed && thread.status !== "running" && thread.status !== "starting" && !this.cleaning.has(thread.id) && !this.restoring.has(thread.id) && !this.deps.host.isRunning(thread.id);
 	}
 	/** `/thread cleanup confirm`: remove those worktrees (never forced) and say what happened to each. */
 	async cleanupWorktrees(mainSessionId) {
 		const lines = [];
-		for (const thread of this.cleanupCandidates(mainSessionId)) {
-			const worktree = thread.worktree;
-			let result;
+		for (const candidate of this.cleanupCandidates(mainSessionId)) {
+			const thread = this.deps.store.thread(candidate.id);
+			if (thread === void 0 || !this.canClean(thread)) continue;
+			const { worktree } = thread;
+			this.cleaning.add(thread.id);
 			try {
-				result = await this.deps.host.removeWorktree(worktree);
+				const result = await this.deps.host.removeWorktree(worktree);
+				if (result.outcome === "dirty") {
+					lines.push(msg().cleanupDirty(thread.n, worktree.path));
+					continue;
+				}
+				const latest = this.deps.store.thread(thread.id) ?? thread;
+				await this.deps.store.putThread({
+					...latest,
+					worktree: {
+						...worktree,
+						removed: true
+					},
+					updatedAt: this.deps.now()
+				});
+				lines.push(msg().cleanupRemoved(thread.n, worktree.branch, result.branchKept));
 			} catch (error) {
 				lines.push(msg().cleanupFailed(thread.n, error instanceof Error ? error.message : String(error)));
-				continue;
+			} finally {
+				this.cleaning.delete(thread.id);
 			}
-			if (result.outcome === "dirty") {
-				lines.push(msg().cleanupDirty(thread.n, worktree.path));
-				continue;
-			}
-			await this.deps.store.putThread({
-				...thread,
-				worktree: {
-					...worktree,
-					removed: true
-				},
-				updatedAt: this.deps.now()
-			});
-			lines.push(msg().cleanupRemoved(thread.n, worktree.branch, result.branchKept));
 		}
 		return lines;
 	}
@@ -1805,10 +1881,33 @@ function registerThreadCommand(ctx, manager, packageName) {
 		definitionId: packageName,
 		name: "thread",
 		description: "Open a thread / 开一个讨论串: /thread [-w] <task>; /thread stop <n>; /thread cleanup",
-		input: { hint: "[-w] <task> | stop <n> | cleanup" },
+		input: { hint: "[-w] <task> | stop <n> | cleanup | restore" },
 		handler: async ({ agent, rawInput }) => {
 			const m = msg();
 			const input = rawInput.trim();
+			if (manager.isThread(agent.id) && (input === "restore" || input === "restore confirm")) {
+				const recovery = manager.directoryRecovery(agent.id);
+				if (recovery === null) return {
+					kind: "success",
+					text: m.restoreDirectoryNone
+				};
+				if (input === "restore") return {
+					kind: "success",
+					text: m.restoreDirectoryConfirm(recovery.folder)
+				};
+				try {
+					await manager.restoreDirectory(agent.id);
+					return {
+						kind: "success",
+						text: m.restoreDirectoryDone(recovery.folder)
+					};
+				} catch (error) {
+					return {
+						kind: "error",
+						text: error instanceof Error ? error.message : String(error)
+					};
+				}
+			}
 			if (!manager.isDispatcher(agent.id)) return {
 				kind: "error",
 				text: m.notAProject
@@ -2045,6 +2144,14 @@ function createHost(ctx) {
 			if (agent === void 0 || directories === void 0) throw new Error(msg().cannotEnter(threadId, path));
 			await directories.set(agent, path);
 		},
+		directoryExists: (path) => {
+			try {
+				return statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+			} catch {
+				return false;
+			}
+		},
+		isRunning: (id) => live(id)?.status === "running",
 		removeWorktree: (worktree) => removeWorktree(systemGit, worktree),
 		/** The latest assistant reply in a live session (searching its recent events only). */
 		lastReply(sessionId) {
@@ -2665,7 +2772,8 @@ const threadSchema = z.object({
 		branch: z.string(),
 		baseCommit: z.string(),
 		repositoryRoot: z.string(),
-		removed: z.boolean().default(false)
+		removed: z.boolean().default(false),
+		restored: z.boolean().default(false)
 	}).nullable().default(null),
 	reminder: z.object({ fallback: z.string().nullable() }).nullable().default(null),
 	stopped: z.boolean().default(false),
@@ -2826,6 +2934,7 @@ async function apply(ctx, config) {
 		const text = textOf(message.content) ?? "";
 		manager.onInbox(agent.id, message.source.kind, Number(agent.session.seq), text).catch(fail);
 	});
+	ctx.on("agent/pre-step", ({ agent }, next) => manager.directoryRecovery(agent.id) === null ? next() : Promise.resolve({ kind: "reject" }));
 	installPerAgent(ctx, manager, projects, config);
 	registerThreadCommand(ctx, manager, name$1);
 	manager.recover().catch(fail);

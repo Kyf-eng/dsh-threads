@@ -37,6 +37,7 @@ const threadSchema = z.object({
     baseCommit: z.string(),
     repositoryRoot: z.string(),
     removed: z.boolean().default(false),
+    restored: z.boolean().default(false),
   }).nullable().default(null),
   reminder: z.object({ fallback: z.string().nullable() }).nullable().default(null),
   stopped: z.boolean().default(false),

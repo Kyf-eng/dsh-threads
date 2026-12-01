@@ -36,6 +36,8 @@ export interface ThreadWorktree {
   repositoryRoot: string
   /** Set by `/thread cleanup confirm` once the checkout is gone. */
   removed: boolean
+  /** The user confirmed moving this session back to its project folder. */
+  restored?: boolean
 }
 
 export interface ThreadRecord {

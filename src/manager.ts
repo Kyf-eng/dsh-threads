@@ -17,7 +17,8 @@ const USER_MESSAGES_MAX = 5
 
 function cardOf(thread: Pick<ThreadRecord, 'id' | 'n' | 'title' | 'worktree'>): ThreadCardInfo {
   const card: ThreadCardInfo = { threadId: thread.id, n: thread.n, title: thread.title }
-  return thread.worktree === null ? card : { ...card, branch: thread.worktree.branch }
+  return thread.worktree === null || thread.worktree.removed || thread.worktree.restored
+    ? card : { ...card, branch: thread.worktree.branch }
 }
 
 /** A live session agent, reduced to what thread orchestration needs. */
@@ -54,6 +55,8 @@ export interface ThreadHost {
   createWorktree(mainSessionId: string, name: string): Promise<ThreadWorktree>
   /** Make `path` the thread's working directory. */
   enterDirectory(threadId: string, path: string): Promise<void>
+  directoryExists(path: string): boolean
+  isRunning(sessionId: string): boolean
   removeWorktree(worktree: ThreadWorktree): Promise<RemoveResult>
   /** Give a session a model without changing DSH's default for new sessions. */
   applyModel(sessionId: string, choice: ModelChoice): Promise<void>
@@ -113,6 +116,8 @@ export class ThreadManager {
   /** DSH inserts its job notice immediately before waking an idle agent. */
   private readonly jobNotices = new Map<string, { seq: number }>()
   private readonly backgroundTurns = new Map<string, number>()
+  private readonly cleaning = new Set<string>()
+  private readonly restoring = new Map<string, Promise<void>>()
   /** Messages each non-thread session has received since the plugin loaded; the lead reminder follows it. */
   private readonly inboxCounts = new Map<string, number>()
 
@@ -134,7 +139,46 @@ export class ThreadManager {
   /** The live worktree a thread works in, if any (for its system prompt). */
   worktreeOf(sessionId: string): ThreadWorktree | null {
     const worktree = this.deps.store.thread(sessionId)?.worktree ?? null
-    return worktree === null || worktree.removed ? null : worktree
+    return worktree === null || worktree.removed || worktree.restored ? null : worktree
+  }
+
+  /** The saved destination, when this session needs the user to confirm a directory change. */
+  directoryRecovery(threadId: string): { folder: string; worktree: string } | null {
+    const thread = this.deps.store.thread(threadId)
+    const tree = thread?.worktree
+    if (thread === undefined || tree == null || tree.restored) return null
+    const worktree = worktreeFolder(tree)
+    if (!tree.removed && !this.cleaning.has(threadId) && this.deps.host.directoryExists(worktree)) return null
+    const folder = this.deps.store.projectOfMain(thread.mainSessionId)?.folder
+      ?? worktreeFolder({ path: tree.repositoryRoot, subdir: tree.subdir })
+    return { folder, worktree }
+  }
+
+  /** Only called by an explicit user action. Never enqueue the earlier instruction for replay. */
+  restoreDirectory(threadId: string): Promise<void> {
+    const pending = this.restoring.get(threadId)
+    if (pending !== undefined) return pending
+    const result = this.restoreDirectoryNow(threadId)
+    this.restoring.set(threadId, result)
+    return result.finally(() => { this.restoring.delete(threadId) })
+  }
+
+  private async restoreDirectoryNow(threadId: string): Promise<void> {
+    const { host, store, now } = this.deps
+    if (this.cleaning.has(threadId) || host.isRunning(threadId)) throw new ThreadError(msg().restoreDirectoryBusy)
+    const recovery = this.directoryRecovery(threadId)
+    if (recovery === null) return
+    try {
+      if (await host.resolve(threadId) === undefined) throw new Error(msg().threadNotFound)
+      if (host.isRunning(threadId)) throw new Error(msg().restoreDirectoryBusy)
+      await host.enterDirectory(threadId, recovery.folder)
+      const thread = store.thread(threadId)
+      if (thread?.worktree != null) {
+        await store.putThread({ ...thread, worktree: { ...thread.worktree, restored: true }, updatedAt: now() })
+      }
+    } catch (error) {
+      throw new ThreadError(msg().restoreDirectoryFailed(recovery.folder, error instanceof Error ? error.message : String(error)))
+    }
   }
 
   /**
@@ -273,6 +317,8 @@ export class ThreadManager {
     const at = this.deps.now()
     // Read again: the thread may have reported (and opened a round of its own) while we waited.
     const current = this.deps.store.thread(thread.id) ?? thread
+    const recovery = this.directoryRecovery(thread.id)
+    if (recovery !== null) throw new ThreadError(msg().restoreDirectoryFirst(n, recovery.folder))
     const next: ThreadRecord = current.round === null
       ? { ...current, status: 'running', round: 'dispatch', userMessages: [], roundStartSeq: agent.seq, roundStartedAt: at, resolved: false, reminder: null, stopped: false, late: false, updatedAt: at }
       // A round the thread's own late report opened becomes an ordinary task round.
@@ -334,6 +380,7 @@ export class ThreadManager {
     }
     // A deleted project's thread is an ordinary conversation now: nothing to report.
     if (!this.isDispatcher(thread.mainSessionId)) return
+    if (this.directoryRecovery(sessionId) !== null) return
     const said = text.trim().length === 0 ? [] : [text.trim()]
     const at = this.deps.now()
     if (thread.round !== null) {
@@ -633,28 +680,36 @@ export class ThreadManager {
 
   /** Worktrees `/thread cleanup` would remove: threads of this main conversation that are not running. */
   cleanupCandidates(mainSessionId: string): ThreadRecord[] {
-    return this.deps.store.threadsOf(mainSessionId)
-      .filter((t) => t.worktree !== null && !t.worktree.removed && t.status !== 'running' && t.status !== 'starting')
+    return this.deps.store.threadsOf(mainSessionId).filter((t) => this.canClean(t))
+  }
+
+  private canClean(thread: ThreadRecord): thread is ThreadRecord & { worktree: ThreadWorktree } {
+    return thread.worktree !== null && !thread.worktree.removed && thread.status !== 'running' && thread.status !== 'starting'
+      && !this.cleaning.has(thread.id) && !this.restoring.has(thread.id) && !this.deps.host.isRunning(thread.id)
   }
 
   /** `/thread cleanup confirm`: remove those worktrees (never forced) and say what happened to each. */
   async cleanupWorktrees(mainSessionId: string): Promise<string[]> {
     const lines: string[] = []
-    for (const thread of this.cleanupCandidates(mainSessionId)) {
-      const worktree = thread.worktree as ThreadWorktree
-      let result: RemoveResult
+    for (const candidate of this.cleanupCandidates(mainSessionId)) {
+      const thread = this.deps.store.thread(candidate.id)
+      if (thread === undefined || !this.canClean(thread)) continue
+      const { worktree } = thread
+      this.cleaning.add(thread.id)
       try {
-        result = await this.deps.host.removeWorktree(worktree)
+        const result = await this.deps.host.removeWorktree(worktree)
+        if (result.outcome === 'dirty') {
+          lines.push(msg().cleanupDirty(thread.n, worktree.path))
+          continue
+        }
+        const latest = this.deps.store.thread(thread.id) ?? thread
+        await this.deps.store.putThread({ ...latest, worktree: { ...worktree, removed: true }, updatedAt: this.deps.now() })
+        lines.push(msg().cleanupRemoved(thread.n, worktree.branch, result.branchKept))
       } catch (error) {
         lines.push(msg().cleanupFailed(thread.n, error instanceof Error ? error.message : String(error)))
-        continue
+      } finally {
+        this.cleaning.delete(thread.id)
       }
-      if (result.outcome === 'dirty') {
-        lines.push(msg().cleanupDirty(thread.n, worktree.path))
-        continue
-      }
-      await this.deps.store.putThread({ ...thread, worktree: { ...worktree, removed: true }, updatedAt: this.deps.now() })
-      lines.push(msg().cleanupRemoved(thread.n, worktree.branch, result.branchKept))
     }
     return lines
   }

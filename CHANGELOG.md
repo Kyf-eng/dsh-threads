@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0 — 2026-12-01
+
+Adds Git setup for new projects, an in-page folder browser in DeepSeek Harness Web, compatibility with DeepSeek Harness 0.2.3, and fixes for archived projects, worktree recovery, background-woken threads and newer sidebar layouts. Tested on macOS Desktop and on DeepSeek Harness Web 0.2.1-rc.2, 0.2.2-rc.5 and 0.2.3-alpha.3. The same `dsh plugin add` command upgrades from 0.1.x, 0.2.0 or 0.3.0-rc.*; projects and threads are kept.
+
+- New: creating a project in a folder outside Git offers to initialize a repository. The card uses the saved project folder and asks for confirmation; make a first commit before creating a worktree.
+- New: the Web project dialog can browse and select a folder or take a typed path.
+- DeepSeek Harness 0.2.2 and 0.2.3: registers `/thread` without the `dsh-commands/brand` subpath removed in 0.2.3, subscribes to 0.2.3's separate session status service, keeps the Projects section between navigation and Workspaces even when the Projects launcher is unpinned, and scrolls long project lists with the host sidebar.
+- Fix: deleting an archived project brings back the conversations it hid while keeping separately archived threads hidden. If a session cannot be restored, the project stays available for retry.
+- Fix: after cleaning up a worktree, confirm switching back to the project folder (from the card above the composer or `/thread restore confirm`) before continuing and resend your message. Historical reports keep the old branch.
+- Fix: you can stop a turn that a finished background job woke before the thread reports, and if another thread reports in that window, the coordinator gets one combined delivery.
+- Fix: the sidebar counts each waiting thread once and labels an approval, plan review or question in the main conversation separately. Notification permission is requested when you enable notifications.
+- Expired proposals are rejected on the host and old settled records are pruned in batches while keeping queued proposals and those linked to threads. Project lists and usage reads do less repeated work, and the package check supports npm 11 and 12.
+
 ## 0.3.0-rc.2 — 2026-12-01
 
 Fixes sidebar layout and plugin loading on newer DeepSeek Harness versions. Verified on Linux Web with 0.2.1-rc.2, 0.2.2-rc.5, and 0.2.3-alpha.3.

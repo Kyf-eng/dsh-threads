@@ -110,6 +110,9 @@ export class ThreadManager {
   private readonly openings = new Map<string, Promise<unknown>>()
   /** Threads whose round ended but whose note is not queued yet; delivery counts them as running. */
   private readonly settling = new Set<string>()
+  /** DSH inserts its job notice immediately before waking an idle agent. */
+  private readonly jobNotices = new Map<string, { seq: number }>()
+  private readonly backgroundTurns = new Map<string, number>()
   /** Messages each non-thread session has received since the plugin loaded; the lead reminder follows it. */
   private readonly inboxCounts = new Map<string, number>()
 
@@ -306,13 +309,23 @@ export class ThreadManager {
 
   /**
    * A message entered a session's inbox. A user message in an idle thread starts a user-driven
-   * round; in any round, the user's words are kept for the report. Anything else that wakes an
-   * idle thread (DSH's own notices, such as a background job finishing) starts no round here: a
-   * stopped thread stays stopped through it, and any other thread opens a round only if it
-   * reports in that turn (recordReport).
+   * round; in any round, the user's words are kept for the report. An idle job notice only
+   * counts if DSH actually starts the agent, since an inject uses the same source kind.
    */
   async onInbox(sessionId: string, sourceKind: string, seq: number, text = ''): Promise<void> {
     if (!this.isThread(sessionId)) this.inboxCounts.set(sessionId, this.inboxCount(sessionId) + 1)
+    if (sourceKind === 'tool-jobs') {
+      const thread = this.deps.store.thread(sessionId)
+      if (thread?.status === 'idle' && thread.round === null && !thread.stopped && this.isDispatcher(thread.mainSessionId)) {
+        const notice = { seq }
+        this.jobNotices.set(sessionId, notice)
+        queueMicrotask(() => {
+          if (this.jobNotices.get(sessionId) === notice) this.jobNotices.delete(sessionId)
+        })
+      }
+    } else {
+      this.jobNotices.delete(sessionId)
+    }
     if (sourceKind !== 'user') return
     const thread = this.deps.store.thread(sessionId)
     if (thread === undefined) {
@@ -330,6 +343,13 @@ export class ThreadManager {
     await this.deps.store.putThread({ ...thread, status: 'running', round: 'user', userMessages: said, roundStartSeq: seq, roundStartedAt: at, resolved: false, reminder: null, stopped: false, late: false, updatedAt: at })
   }
 
+  onRunning(sessionId: string): void {
+    const job = this.jobNotices.get(sessionId)
+    if (job === undefined) return
+    this.jobNotices.delete(sessionId)
+    this.backgroundTurns.set(sessionId, job.seq)
+  }
+
   /** The user spoke in a main conversation: automatic wake-ups may start again. */
   private onMainUserMessage(mainSessionId: string): Promise<void> {
     // In the delivery chain: a flush in flight writes back the record it read, which would
@@ -343,19 +363,26 @@ export class ThreadManager {
 
   /** A session went idle: settle a thread's round, or deliver notes held for a main conversation. */
   async onIdle(sessionId: string): Promise<void> {
+    const backgroundSeq = this.backgroundTurns.get(sessionId)
+    this.backgroundTurns.delete(sessionId)
     const thread = this.deps.store.thread(sessionId)
     if (thread === undefined) {
       if (this.deps.store.main(sessionId).pendingNotes.length > 0) await this.flush(sessionId)
       return
     }
     if (thread.round === null) {
-      if (thread.status === 'running') await this.deps.store.putThread({ ...thread, status: 'idle', updatedAt: this.deps.now() })
+      const stopped = backgroundSeq !== undefined && this.deps.host.stoppedByUser(sessionId, backgroundSeq)
+      if (thread.status === 'running' || stopped) {
+        await this.deps.store.putThread({ ...thread, status: 'idle', stopped: thread.stopped || stopped, updatedAt: this.deps.now() })
+      }
+      // An unreported background turn has nothing to send, but peers may have queued reports.
+      if (backgroundSeq !== undefined) await this.flush(thread.mainSessionId)
       return
     }
     // The user stopped the round (DSH's stop button in the thread, or ours): never remind it back to work.
     const stopped = this.deps.host.stoppedByUser(thread.id, thread.roundStartSeq ?? 0)
     // A task round that ended without thread_report: ask once, keep the round open.
-    if (!stopped && thread.round === 'dispatch' && thread.reminder === null && this.deps.config.reportReminder
+    if (!stopped && !thread.late && thread.round === 'dispatch' && thread.reminder === null && this.deps.config.reportReminder
       && currentReport(thread) === null && await this.remind(thread)) return
     // Until the note is queued, delivery must not mistake this thread for finished-and-reported:
     // another thread settling at the same moment would otherwise wake the main conversation alone.
@@ -573,7 +600,7 @@ export class ThreadManager {
       ? {
           ...thread,
           status: 'running', round: thread.lastRound ?? 'dispatch', late: true, userMessages: [], reminder: null,
-          roundStartSeq: seq ?? thread.roundStartSeq, roundStartedAt: report.at,
+          roundStartSeq: this.backgroundTurns.get(threadId) ?? seq ?? thread.roundStartSeq, roundStartedAt: report.at,
           lastReport: report, updatedAt: report.at,
         }
       : { ...thread, lastReport: report, updatedAt: report.at })
@@ -587,8 +614,9 @@ export class ThreadManager {
       if (main.pendingNotes.length === 0) return
       const agent = await this.deps.host.resolve(mainSessionId)
       if (agent === undefined) return
-      const settling = this.deps.store.threadsOf(mainSessionId).filter((t) => this.settling.has(t.id)).length
-      const { record } = flushNotes(main, agent, this.runningCount(mainSessionId) + settling, this.deps.config.maxAutoWakes)
+      const active = this.deps.store.threadsOf(mainSessionId)
+        .filter((t) => t.status === 'starting' || t.status === 'running' || this.settling.has(t.id) || this.backgroundTurns.has(t.id)).length
+      const { record } = flushNotes(main, agent, active, this.deps.config.maxAutoWakes)
       await this.deps.store.putMain(record)
     })
   }

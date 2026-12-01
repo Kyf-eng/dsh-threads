@@ -47,6 +47,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
 
   ctx.on('agent/status', ({ agent, status }) => {
     if (status === 'idle') manager.onIdle(agent.id).catch(fail)
+    else manager.onRunning(agent.id)
   })
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     const text = textOf(message.content as { type: string; text?: string }[] | undefined) ?? ''

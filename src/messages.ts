@@ -101,6 +101,7 @@ const zh = {
   modelRefused: (reason: string) => `主对话没法换成这个模型：${reason}`,
   archiveWhileRunning: '还有讨论串在运行，等它们结束再归档。',
   mainBusy: (reason: string) => `主对话现在没法归档（可能还在运行）：${reason}`,
+  restoreSessionFailed: (id: string, reason: string) => `无法恢复会话 ${id}：${reason}。项目仍保留，可以重试。`,
   deleteWhileRunning: '还有讨论串在运行，等它们结束再删除。',
   badRequest: (issues: readonly string[]) => `请求参数不对：${issues.join('；')}`,
 
@@ -233,6 +234,7 @@ const en: Messages = {
   modelRefused: (reason) => `The main conversation cannot use this model: ${reason}`,
   archiveWhileRunning: 'Threads are still running; archive the project once they finish.',
   mainBusy: (reason) => `The main conversation cannot be archived now (it may still be running): ${reason}`,
+  restoreSessionFailed: (id, reason) => `Could not restore session ${id}: ${reason}. The project is still saved. You can retry.`,
   deleteWhileRunning: 'Threads are still running; delete the project once they finish.',
   badRequest: (issues) => `Invalid request: ${issues.join('; ')}`,
 

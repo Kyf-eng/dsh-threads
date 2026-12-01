@@ -147,7 +147,12 @@ export function createHost(ctx: Context): ThreadHost & ProjectHost & ReplyHost {
       await ctx.workspaceRegistry.archiveSession(sessionId as SessionId, { stopActivity: false })
     },
 
+    isSessionArchived(sessionId) {
+      return ctx.workspaceRegistry.archivedSessionIds.includes(sessionId as SessionId)
+    },
+
     async unarchiveSession(sessionId) {
+      // DSH drops the archive entry even when the session itself no longer exists.
       await ctx.workspaceRegistry.unarchiveSession(sessionId as SessionId)
     },
 

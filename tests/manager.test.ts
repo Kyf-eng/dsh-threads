@@ -353,6 +353,41 @@ describe('a thread that reports again after its round ended', () => {
     expect(thread.followups).toHaveLength(1)
   })
 
+  it('keeps a background turn stopped even when it was stopped before reporting', async () => {
+    const thread = await reportedOnce()
+    const waking = t.manager.onInbox(thread.id, 'tool-jobs', 30)
+    thread.status = 'running'
+    t.manager.onRunning(thread.id)
+    await waking
+    await t.manager.stop(thread.id)
+    await t.manager.onIdle(thread.id)
+
+    expect(t.store.thread(thread.id)).toMatchObject({ stopped: true, lastReport: { summary: '构建已在后台启动，结果待回报' } })
+    expect(t.main.followups).toHaveLength(1)
+    expect(t.main.injects).toHaveLength(0)
+    await expect(t.manager.recordReport(thread.id, report('晚到的回报'))).rejects.toThrow('用户已经停止了这个讨论串')
+  })
+
+  it('holds a peer report while a background turn is running and has not reported yet', async () => {
+    const thread = await reportedOnce()
+    await t.manager.open('main', { title: 'b', task: 'y', initiation: 'user_asked' })
+    const waking = t.manager.onInbox(thread.id, 'tool-jobs', 30)
+    thread.status = 'running'
+    t.manager.onRunning(thread.id)
+    await waking
+    await t.manager.recordReport('session-2', report('b 做完了'))
+    await t.manager.onIdle('session-2')
+    expect(t.main.followups).toHaveLength(1)
+    expect(t.store.main('main').pendingNotes).toHaveLength(1)
+
+    await t.manager.recordReport(thread.id, report('构建通过'))
+    thread.status = 'idle'
+    await t.manager.onIdle(thread.id)
+    expect(t.main.followups).toHaveLength(2)
+    expect(t.main.followups[1]).toContain('构建通过')
+    expect(t.main.followups[1]).toContain('b 做完了')
+  })
+
   it('holds the late report while another thread is running, then delivers both together', async () => {
     const thread = await reportedOnce()
     await t.manager.open('main', { title: 'b', task: 'y', initiation: 'user_asked' })

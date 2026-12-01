@@ -32,6 +32,8 @@ export interface ProjectHost {
   rename(sessionId: string, title: string): void
   /** Archive a session in DSH (it leaves the sidebar and cannot run); throws when it is busy. */
   archiveSession(sessionId: string): Promise<void>
+  isSessionArchived(sessionId: string): boolean
+  /** Idempotent, including an id whose session was deleted. Rejects on host failure. */
   unarchiveSession(sessionId: string): Promise<void>
   /** Give a session this model (null: DSH's default) without changing DSH's default for new sessions. */
   applyModel(sessionId: string, choice: ModelChoice | null): Promise<void>
@@ -103,6 +105,7 @@ const sameModel = (a: ModelChoice | null, b: ModelChoice | null) =>
 
 export class Projects {
   private readonly listeners = new Set<() => void>()
+  private readonly mutations = new Map<string, Promise<unknown>>()
 
   constructor(private readonly deps: ProjectsDeps) {}
 
@@ -181,6 +184,7 @@ export class Projects {
       icon: 'folder',
       goal: '',
       archived: false,
+      archivedSessionIds: null,
       notify: 'attention',
       mainModel: null,
       threadModel: null,
@@ -198,7 +202,11 @@ export class Projects {
     return project
   }
 
-  async update(id: string, patch: ProjectPatch): Promise<ProjectRecord> {
+  update(id: string, patch: ProjectPatch): Promise<ProjectRecord> {
+    return this.mutate(id, () => this.updateNow(id, patch))
+  }
+
+  private async updateNow(id: string, patch: ProjectPatch): Promise<ProjectRecord> {
     const project = this.require(id)
     // The coordinator model is the main conversation's own selection: apply it before saving.
     if (patch.mainModel !== undefined && !sameModel(patch.mainModel, project.mainModel)) {
@@ -231,7 +239,11 @@ export class Projects {
     return next
   }
 
-  async setPinned(id: string, pinned: boolean): Promise<ProjectRecord> {
+  setPinned(id: string, pinned: boolean): Promise<ProjectRecord> {
+    return this.mutate(id, () => this.setPinnedNow(id, pinned))
+  }
+
+  private async setPinnedNow(id: string, pinned: boolean): Promise<ProjectRecord> {
     const next = { ...this.require(id), pinned, updatedAt: this.deps.now() }
     await this.deps.store.putProject(next)
     this.changed()
@@ -242,38 +254,73 @@ export class Projects {
    * Archive the project with its main conversation and threads (DSH archives the sessions: they
    * leave the sidebar and cannot run; nothing is deleted). Refused while a thread is running.
    */
-  async archive(id: string): Promise<ProjectRecord> {
+  archive(id: string): Promise<ProjectRecord> {
+    return this.mutate(id, () => this.archiveNow(id))
+  }
+
+  private async archiveNow(id: string): Promise<ProjectRecord> {
     const project = this.require(id)
+    if (project.archived) return project
     const threads = this.deps.store.threadsOf(project.mainSessionId)
     if (threads.some((t) => t.status === 'running' || t.status === 'starting')) {
       throw new ProjectError(msg().archiveWhileRunning)
     }
-    try {
-      await this.deps.host.archiveSession(project.mainSessionId)
-    } catch (error) {
-      throw new ProjectError(msg().mainBusy(error instanceof Error ? error.message : String(error)))
+    const { host } = this.deps
+    const archivedSessionIds: string[] = []
+    if (!host.isSessionArchived(project.mainSessionId)) {
+      try {
+        await host.archiveSession(project.mainSessionId)
+      } catch (error) {
+        throw new ProjectError(msg().mainBusy(error instanceof Error ? error.message : String(error)))
+      }
+      archivedSessionIds.push(project.mainSessionId)
     }
     for (const thread of threads) {
-      // A thread whose session was deleted in DSH is simply skipped.
-      await this.deps.host.archiveSession(thread.id).catch(() => {})
+      if (thread.archived || host.isSessionArchived(thread.id)) continue
+      // Keep the list of sessions this operation actually hid.
+      await host.archiveSession(thread.id).then(() => archivedSessionIds.push(thread.id), () => {})
     }
-    const next = { ...project, archived: true, pinned: false, updatedAt: this.deps.now() }
+    const next = { ...project, archived: true, archivedSessionIds, pinned: false, updatedAt: this.deps.now() }
     await this.deps.store.putProject(next)
     this.changed()
     return next
   }
 
-  async unarchive(id: string): Promise<ProjectRecord> {
+  unarchive(id: string): Promise<ProjectRecord> {
+    return this.mutate(id, () => this.unarchiveNow(id))
+  }
+
+  private async unarchiveNow(id: string): Promise<ProjectRecord> {
     const project = this.require(id)
-    // Threads the user archived on their own stay archived.
-    const threads = this.deps.store.threadsOf(project.mainSessionId).filter((t) => !t.archived)
-    for (const sessionId of [project.mainSessionId, ...threads.map((t) => t.id)]) {
-      await this.deps.host.unarchiveSession(sessionId).catch(() => {})
-    }
-    const next = { ...project, archived: false, updatedAt: this.deps.now() }
+    if (!project.archived) return project
+    await this.restoreArchivedSessions(project)
+    const next = { ...project, archived: false, archivedSessionIds: null, updatedAt: this.deps.now() }
     await this.deps.store.putProject(next)
     this.changed()
     return next
+  }
+
+  private mutate<T>(id: string, run: () => Promise<T>): Promise<T> {
+    const previous = this.mutations.get(id) ?? Promise.resolve()
+    const result = previous.then(run, run)
+    this.mutations.set(id, result)
+    return result.finally(() => {
+      if (this.mutations.get(id) === result) this.mutations.delete(id)
+    })
+  }
+
+  private async restoreArchivedSessions(project: ProjectRecord): Promise<void> {
+    const threads = this.deps.store.threadsOf(project.mainSessionId)
+    const separatelyArchived = new Set(threads.filter((t) => t.archived).map((t) => t.id))
+    const ids = project.archivedSessionIds ?? [project.mainSessionId, ...threads.map((t) => t.id)]
+    for (const sessionId of ids) {
+      if (separatelyArchived.has(sessionId)) continue
+      try {
+        await this.deps.host.unarchiveSession(sessionId)
+      } catch (error) {
+        throw new ProjectError(msg().restoreSessionFailed(sessionId, error instanceof Error ? error.message : String(error)))
+      }
+    }
   }
 
   /** Token usage of the main conversation and every thread ("使用情况" in the settings). */
@@ -299,11 +346,16 @@ export class Projects {
   }
 
   /** Forget the project. Its main conversation and threads stay as ordinary sessions. Refused while a thread is running. */
-  async remove(id: string): Promise<void> {
+  remove(id: string): Promise<void> {
+    return this.mutate(id, () => this.removeNow(id))
+  }
+
+  private async removeNow(id: string): Promise<void> {
     const project = this.require(id)
     if (this.deps.store.threadsOf(project.mainSessionId).some((t) => t.status === 'running' || t.status === 'starting')) {
       throw new ProjectError(msg().deleteWhileRunning)
     }
+    if (project.archived) await this.restoreArchivedSessions(project)
     await this.deps.store.removeProject(id)
     this.changed()
   }

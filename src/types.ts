@@ -143,6 +143,8 @@ export interface ProjectRecord {
   goal: string
   /** Archived projects leave the page's main list; their sessions are archived in DSH. */
   archived: boolean
+  /** Sessions hidden by this project's archive action. Null for older archives. */
+  archivedSessionIds?: string[] | null
   /** Which events raise a desktop notification. */
   notify: NotifyLevel
   /** Model for the main conversation; null follows DSH's default. */

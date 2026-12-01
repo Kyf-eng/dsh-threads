@@ -99,6 +99,7 @@ const zh = {
 	modelRefused: (reason) => `主对话没法换成这个模型：${reason}`,
 	archiveWhileRunning: "还有讨论串在运行，等它们结束再归档。",
 	mainBusy: (reason) => `主对话现在没法归档（可能还在运行）：${reason}`,
+	restoreSessionFailed: (id, reason) => `无法恢复会话 ${id}：${reason}。项目仍保留，可以重试。`,
 	deleteWhileRunning: "还有讨论串在运行，等它们结束再删除。",
 	badRequest: (issues) => `请求参数不对：${issues.join("；")}`,
 	usage: "用法：/thread <任务>；/thread -w <任务> 在独立 worktree 里做；/thread stop <n> 停止讨论串 #n；/thread cleanup 清理做完的 worktree。",
@@ -216,6 +217,7 @@ const en = {
 	modelRefused: (reason) => `The main conversation cannot use this model: ${reason}`,
 	archiveWhileRunning: "Threads are still running; archive the project once they finish.",
 	mainBusy: (reason) => `The main conversation cannot be archived now (it may still be running): ${reason}`,
+	restoreSessionFailed: (id, reason) => `Could not restore session ${id}: ${reason}. The project is still saved. You can retry.`,
 	deleteWhileRunning: "Threads are still running; delete the project once they finish.",
 	badRequest: (issues) => `Invalid request: ${issues.join("; ")}`,
 	usage: "Usage: /thread <task>; /thread -w <task> to work in its own worktree; /thread stop <n> to stop thread #n; /thread cleanup to remove finished worktrees.",
@@ -351,6 +353,7 @@ const sameModel = (a, b) => a?.provider === b?.provider && a?.model === b?.model
 var Projects = class {
 	deps;
 	listeners = /* @__PURE__ */ new Set();
+	mutations = /* @__PURE__ */ new Map();
 	constructor(deps) {
 		this.deps = deps;
 	}
@@ -425,6 +428,7 @@ var Projects = class {
 			icon: "folder",
 			goal: "",
 			archived: false,
+			archivedSessionIds: null,
 			notify: "attention",
 			mainModel: null,
 			threadModel: null,
@@ -440,7 +444,10 @@ var Projects = class {
 		if (project === void 0) throw new ProjectError(msg().projectNotFound);
 		return project;
 	}
-	async update(id, patch) {
+	update(id, patch) {
+		return this.mutate(id, () => this.updateNow(id, patch));
+	}
+	async updateNow(id, patch) {
 		const project = this.require(id);
 		if (patch.mainModel !== void 0 && !sameModel(patch.mainModel, project.mainModel)) try {
 			await this.deps.host.applyModel(project.mainSessionId, patch.mainModel);
@@ -465,7 +472,10 @@ var Projects = class {
 		this.changed();
 		return next;
 	}
-	async setPinned(id, pinned) {
+	setPinned(id, pinned) {
+		return this.mutate(id, () => this.setPinnedNow(id, pinned));
+	}
+	async setPinnedNow(id, pinned) {
 		const next = {
 			...this.require(id),
 			pinned,
@@ -479,19 +489,32 @@ var Projects = class {
 	* Archive the project with its main conversation and threads (DSH archives the sessions: they
 	* leave the sidebar and cannot run; nothing is deleted). Refused while a thread is running.
 	*/
-	async archive(id) {
+	archive(id) {
+		return this.mutate(id, () => this.archiveNow(id));
+	}
+	async archiveNow(id) {
 		const project = this.require(id);
+		if (project.archived) return project;
 		const threads = this.deps.store.threadsOf(project.mainSessionId);
 		if (threads.some((t) => t.status === "running" || t.status === "starting")) throw new ProjectError(msg().archiveWhileRunning);
-		try {
-			await this.deps.host.archiveSession(project.mainSessionId);
-		} catch (error) {
-			throw new ProjectError(msg().mainBusy(error instanceof Error ? error.message : String(error)));
+		const { host } = this.deps;
+		const archivedSessionIds = [];
+		if (!host.isSessionArchived(project.mainSessionId)) {
+			try {
+				await host.archiveSession(project.mainSessionId);
+			} catch (error) {
+				throw new ProjectError(msg().mainBusy(error instanceof Error ? error.message : String(error)));
+			}
+			archivedSessionIds.push(project.mainSessionId);
 		}
-		for (const thread of threads) await this.deps.host.archiveSession(thread.id).catch(() => {});
+		for (const thread of threads) {
+			if (thread.archived || host.isSessionArchived(thread.id)) continue;
+			await host.archiveSession(thread.id).then(() => archivedSessionIds.push(thread.id), () => {});
+		}
 		const next = {
 			...project,
 			archived: true,
+			archivedSessionIds,
 			pinned: false,
 			updatedAt: this.deps.now()
 		};
@@ -499,18 +522,42 @@ var Projects = class {
 		this.changed();
 		return next;
 	}
-	async unarchive(id) {
+	unarchive(id) {
+		return this.mutate(id, () => this.unarchiveNow(id));
+	}
+	async unarchiveNow(id) {
 		const project = this.require(id);
-		const threads = this.deps.store.threadsOf(project.mainSessionId).filter((t) => !t.archived);
-		for (const sessionId of [project.mainSessionId, ...threads.map((t) => t.id)]) await this.deps.host.unarchiveSession(sessionId).catch(() => {});
+		if (!project.archived) return project;
+		await this.restoreArchivedSessions(project);
 		const next = {
 			...project,
 			archived: false,
+			archivedSessionIds: null,
 			updatedAt: this.deps.now()
 		};
 		await this.deps.store.putProject(next);
 		this.changed();
 		return next;
+	}
+	mutate(id, run) {
+		const result = (this.mutations.get(id) ?? Promise.resolve()).then(run, run);
+		this.mutations.set(id, result);
+		return result.finally(() => {
+			if (this.mutations.get(id) === result) this.mutations.delete(id);
+		});
+	}
+	async restoreArchivedSessions(project) {
+		const threads = this.deps.store.threadsOf(project.mainSessionId);
+		const separatelyArchived = new Set(threads.filter((t) => t.archived).map((t) => t.id));
+		const ids = project.archivedSessionIds ?? [project.mainSessionId, ...threads.map((t) => t.id)];
+		for (const sessionId of ids) {
+			if (separatelyArchived.has(sessionId)) continue;
+			try {
+				await this.deps.host.unarchiveSession(sessionId);
+			} catch (error) {
+				throw new ProjectError(msg().restoreSessionFailed(sessionId, error instanceof Error ? error.message : String(error)));
+			}
+		}
 	}
 	/** Token usage of the main conversation and every thread ("使用情况" in the settings). */
 	async usage(id) {
@@ -548,9 +595,13 @@ var Projects = class {
 		};
 	}
 	/** Forget the project. Its main conversation and threads stay as ordinary sessions. Refused while a thread is running. */
-	async remove(id) {
+	remove(id) {
+		return this.mutate(id, () => this.removeNow(id));
+	}
+	async removeNow(id) {
 		const project = this.require(id);
 		if (this.deps.store.threadsOf(project.mainSessionId).some((t) => t.status === "running" || t.status === "starting")) throw new ProjectError(msg().deleteWhileRunning);
+		if (project.archived) await this.restoreArchivedSessions(project);
 		await this.deps.store.removeProject(id);
 		this.changed();
 	}
@@ -1094,6 +1145,9 @@ var ThreadManager = class {
 	openings = /* @__PURE__ */ new Map();
 	/** Threads whose round ended but whose note is not queued yet; delivery counts them as running. */
 	settling = /* @__PURE__ */ new Set();
+	/** DSH inserts its job notice immediately before waking an idle agent. */
+	jobNotices = /* @__PURE__ */ new Map();
+	backgroundTurns = /* @__PURE__ */ new Map();
 	/** Messages each non-thread session has received since the plugin loaded; the lead reminder follows it. */
 	inboxCounts = /* @__PURE__ */ new Map();
 	constructor(deps) {
@@ -1323,13 +1377,21 @@ var ThreadManager = class {
 	}
 	/**
 	* A message entered a session's inbox. A user message in an idle thread starts a user-driven
-	* round; in any round, the user's words are kept for the report. Anything else that wakes an
-	* idle thread (DSH's own notices, such as a background job finishing) starts no round here: a
-	* stopped thread stays stopped through it, and any other thread opens a round only if it
-	* reports in that turn (recordReport).
+	* round; in any round, the user's words are kept for the report. An idle job notice only
+	* counts if DSH actually starts the agent, since an inject uses the same source kind.
 	*/
 	async onInbox(sessionId, sourceKind, seq, text = "") {
 		if (!this.isThread(sessionId)) this.inboxCounts.set(sessionId, this.inboxCount(sessionId) + 1);
+		if (sourceKind === "tool-jobs") {
+			const thread = this.deps.store.thread(sessionId);
+			if (thread?.status === "idle" && thread.round === null && !thread.stopped && this.isDispatcher(thread.mainSessionId)) {
+				const notice = { seq };
+				this.jobNotices.set(sessionId, notice);
+				queueMicrotask(() => {
+					if (this.jobNotices.get(sessionId) === notice) this.jobNotices.delete(sessionId);
+				});
+			}
+		} else this.jobNotices.delete(sessionId);
 		if (sourceKind !== "user") return;
 		const thread = this.deps.store.thread(sessionId);
 		if (thread === void 0) {
@@ -1361,6 +1423,12 @@ var ThreadManager = class {
 			updatedAt: at
 		});
 	}
+	onRunning(sessionId) {
+		const job = this.jobNotices.get(sessionId);
+		if (job === void 0) return;
+		this.jobNotices.delete(sessionId);
+		this.backgroundTurns.set(sessionId, job.seq);
+	}
 	/** The user spoke in a main conversation: automatic wake-ups may start again. */
 	onMainUserMessage(mainSessionId) {
 		return this.serial(mainSessionId, async () => {
@@ -1374,21 +1442,26 @@ var ThreadManager = class {
 	}
 	/** A session went idle: settle a thread's round, or deliver notes held for a main conversation. */
 	async onIdle(sessionId) {
+		const backgroundSeq = this.backgroundTurns.get(sessionId);
+		this.backgroundTurns.delete(sessionId);
 		const thread = this.deps.store.thread(sessionId);
 		if (thread === void 0) {
 			if (this.deps.store.main(sessionId).pendingNotes.length > 0) await this.flush(sessionId);
 			return;
 		}
 		if (thread.round === null) {
-			if (thread.status === "running") await this.deps.store.putThread({
+			const stopped = backgroundSeq !== void 0 && this.deps.host.stoppedByUser(sessionId, backgroundSeq);
+			if (thread.status === "running" || stopped) await this.deps.store.putThread({
 				...thread,
 				status: "idle",
+				stopped: thread.stopped || stopped,
 				updatedAt: this.deps.now()
 			});
+			if (backgroundSeq !== void 0) await this.flush(thread.mainSessionId);
 			return;
 		}
 		const stopped = this.deps.host.stoppedByUser(thread.id, thread.roundStartSeq ?? 0);
-		if (!stopped && thread.round === "dispatch" && thread.reminder === null && this.deps.config.reportReminder && currentReport(thread) === null && await this.remind(thread)) return;
+		if (!stopped && !thread.late && thread.round === "dispatch" && thread.reminder === null && this.deps.config.reportReminder && currentReport(thread) === null && await this.remind(thread)) return;
 		this.settling.add(thread.id);
 		try {
 			await this.settle(thread, stopped);
@@ -1630,7 +1703,7 @@ var ThreadManager = class {
 			late: true,
 			userMessages: [],
 			reminder: null,
-			roundStartSeq: seq ?? thread.roundStartSeq,
+			roundStartSeq: this.backgroundTurns.get(threadId) ?? seq ?? thread.roundStartSeq,
 			roundStartedAt: report.at,
 			lastReport: report,
 			updatedAt: report.at
@@ -1648,8 +1721,8 @@ var ThreadManager = class {
 			if (main.pendingNotes.length === 0) return;
 			const agent = await this.deps.host.resolve(mainSessionId);
 			if (agent === void 0) return;
-			const settling = this.deps.store.threadsOf(mainSessionId).filter((t) => this.settling.has(t.id)).length;
-			const { record } = flushNotes(main, agent, this.runningCount(mainSessionId) + settling, this.deps.config.maxAutoWakes);
+			const active = this.deps.store.threadsOf(mainSessionId).filter((t) => t.status === "starting" || t.status === "running" || this.settling.has(t.id) || this.backgroundTurns.has(t.id)).length;
+			const { record } = flushNotes(main, agent, active, this.deps.config.maxAutoWakes);
 			await this.deps.store.putMain(record);
 		});
 	}
@@ -1926,6 +1999,9 @@ function createHost(ctx) {
 		},
 		async archiveSession(sessionId) {
 			await ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: false });
+		},
+		isSessionArchived(sessionId) {
+			return ctx.workspaceRegistry.archivedSessionIds.includes(sessionId);
 		},
 		async unarchiveSession(sessionId) {
 			await ctx.workspaceRegistry.unarchiveSession(sessionId);
@@ -2650,6 +2726,7 @@ const projectSchema = z.object({
 	icon: z.string().default("folder"),
 	goal: z.string().default(""),
 	archived: z.boolean().default(false),
+	archivedSessionIds: z.array(z.string()).nullable().default(null),
 	notify: z.enum([
 		"all",
 		"attention",
@@ -2743,6 +2820,7 @@ async function apply(ctx, config) {
 	const fail = (error) => warn(`dsh-threads: ${String(error)}`);
 	ctx.on("agent/status", ({ agent, status }) => {
 		if (status === "idle") manager.onIdle(agent.id).catch(fail);
+		else manager.onRunning(agent.id);
 	});
 	ctx.on("agent/inbox/inserted", ({ agent, message }) => {
 		const text = textOf(message.content) ?? "";

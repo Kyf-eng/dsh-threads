@@ -41,7 +41,7 @@ describe('stored records from earlier versions', () => {
       pinned: true, instructions: '用中文', createdAt: '', updatedAt: '',
     }
     expect(table('projects').parse(m2a)).toEqual({
-      ...m2a, icon: 'folder', goal: '', archived: false, notify: 'attention', mainModel: null, threadModel: null,
+      ...m2a, icon: 'folder', goal: '', archived: false, archivedSessionIds: null, notify: 'attention', mainModel: null, threadModel: null,
     })
   })
 

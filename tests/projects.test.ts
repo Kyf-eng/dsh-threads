@@ -11,6 +11,7 @@ function setup() {
   const renamed: string[] = []
   const threads = new Set<string>()
   const archived = new Set<string>()
+  const restoreFailures = new Set<string>()
   const busy = new Set<string>()
   const applied: string[] = []
   const usage = new Map<string, { uncachedInputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }>()
@@ -35,7 +36,11 @@ function setup() {
       if (busy.has(sessionId)) throw new Error('workspace/session-active')
       archived.add(sessionId)
     },
-    async unarchiveSession(sessionId) { archived.delete(sessionId) },
+    isSessionArchived: (id) => archived.has(id),
+    async unarchiveSession(sessionId) {
+      if (restoreFailures.has(sessionId)) throw new Error('storage unavailable')
+      archived.delete(sessionId)
+    },
     async applyModel(sessionId, choice) {
       if (choice?.model === 'missing') throw new Error('session/model-unavailable')
       applied.push(`${sessionId}:${choice === null ? 'default' : choice.model}`)
@@ -61,7 +66,7 @@ function setup() {
   })
   let changes = 0
   projects.onChange(() => { changes += 1 })
-  return { store, projects, created, renamed, threads, archived, busy, applied, usage, changes: () => changes }
+  return { store, projects, created, renamed, threads, archived, busy, applied, usage, restoreFailures, changes: () => changes }
 }
 
 function threadOf(mainSessionId: string, id: string, status: 'idle' | 'running') {
@@ -125,6 +130,40 @@ describe('Projects', () => {
     await t.store.putThread(threadOf('session-main-1', 'session-t1', 'idle'))
     await t.projects.remove(project.id)
     expect(t.store.projects()).toEqual([])
+  })
+
+  it('restores project-hidden sessions on delete and keeps separately archived sessions hidden', async () => {
+    const project = await t.projects.create({ title: 'A', workspaceId: 'ws-1' })
+    const main = project.mainSessionId
+    await t.store.putThread(threadOf(main, 'project-hidden', 'idle'))
+    await t.store.putThread({ ...threadOf(main, 'plugin-archived', 'idle'), n: 2, archived: true })
+    await t.store.putThread({ ...threadOf(main, 'host-archived', 'idle'), n: 3 })
+    t.archived.add('plugin-archived')
+    t.archived.add('host-archived')
+    await t.projects.archive(project.id)
+    await t.projects.remove(project.id)
+    expect([...t.archived]).toEqual(['plugin-archived', 'host-archived'])
+    expect(t.store.project(project.id)).toBeUndefined()
+  })
+
+  it('keeps a legacy archived project when restoration fails and retries despite a missing session', async () => {
+    const project = await t.projects.create({ title: 'A', fromSessionId: 'existing' })
+    await t.store.putThread(threadOf('existing', 'missing-session', 'idle'))
+    await t.store.putThread({ ...threadOf('existing', 'restore-fails', 'idle'), n: 2 })
+    await t.store.putProject({ ...project, archived: true, archivedSessionIds: null })
+    t.archived.add('existing')
+    t.archived.add('restore-fails')
+    t.restoreFailures.add('restore-fails')
+
+    await expect(t.projects.remove(project.id)).rejects.toThrow('storage unavailable')
+    expect(t.store.project(project.id)?.archived).toBe(true)
+    t.restoreFailures.clear()
+    await t.projects.remove(project.id)
+    expect(t.archived.size).toBe(0)
+    t.threads.add('restore-fails')
+    await expect(t.projects.create({ title: 'Thread', fromSessionId: 'restore-fails' })).rejects.toBeInstanceOf(ProjectError)
+    const recreated = await t.projects.create({ title: 'Again', fromSessionId: 'existing' })
+    expect(t.projects.ofSession('restore-fails')?.id).toBe(recreated.id)
   })
 
   it('stops hiding and locking a deleted project\'s threads', async () => {

@@ -88,6 +88,7 @@ const projectSchema = z.object({
   icon: z.string().default('folder'),
   goal: z.string().default(''),
   archived: z.boolean().default(false),
+  archivedSessionIds: z.array(z.string()).nullable().default(null),
   notify: z.enum(['all', 'attention', 'waiting', 'none']).default('attention'),
   mainModel: modelSchema.nullable().default(null),
   threadModel: modelSchema.nullable().default(null),

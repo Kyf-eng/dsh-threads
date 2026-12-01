@@ -4,13 +4,13 @@
 
 一个 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 插件，照着 Claude 的"项目 + 讨论串"做。项目的主对话当调度员：遇到能独立完成的任务，就开一个**讨论串**——一个你能点进去接着聊的真实会话；讨论串做完后，把简短的回报发回主对话。
 
-> 状态：从 0.1.0 起是正式版，各个版本见 [Releases](https://github.com/Kyf-eng/dsh-threads/releases)。基于 DeepSeek Harness 0.2.1-rc.2 开发，在 0.2.1-rc.2、0.2.1-rc.3 和 0.2.2-rc.1 上测试过。更新记录见 [CHANGELOG.md](CHANGELOG.md)，设计说明见 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)。
+> 状态：从 0.1.0 起是正式版，各个版本见 [Releases](https://github.com/Kyf-eng/dsh-threads/releases)。基于 DeepSeek Harness 0.2.1-rc.2 开发，在 0.2.1-rc.2、0.2.1-rc.3、0.2.2-rc.1、0.2.2-rc.5 和 0.2.3-alpha.3 上测试过。更新记录见 [CHANGELOG.md](CHANGELOG.md)，设计说明见 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)。
 
 ![一条消息，主对话开出三条讨论串同时干活](https://raw.githubusercontent.com/Kyf-eng/dsh-threads/main/docs/media/demo.gif)
 
 ## 功能
 
-- **项目**：一个文件夹 + 一个常驻主对话，有图标、给协调者的目标，以及所有讨论串也会收到的项目说明。在左侧"项目"里新建（用系统的文件夹选择器选文件夹），或者在会话的"…"菜单里选"设为项目"。卡片的"⋮"菜单可以置顶、归档、删除、设置这个项目的桌面通知，以及打开项目设置（协调器和讨论串的模型、使用情况）。
+- **项目**：一个文件夹 + 一个常驻主对话，有图标、给协调者的目标，以及所有讨论串也会收到的项目说明。在左侧"项目"里新建（桌面版用系统的文件夹选择器，Web 版可在页面内浏览目录或输入路径；非 Git 文件夹建好项目后会提示初始化仓库），或者在会话的"…"菜单里选"设为项目"。卡片的"⋮"菜单可以置顶、归档、删除、设置这个项目的桌面通知，以及打开项目设置（协调器和讨论串的模型、使用情况）。
 - **讨论串**：主对话为能独立完成的工作开讨论串、给讨论串追加指令，也会提出你没要求的建议（放在输入框上方的卡片里，你点了才开始）。每个讨论串都是真实会话：在右侧面板打开，直接和它对话。
 - **回报**：讨论串回报做完了什么、改了哪些文件、要你决定什么。主对话只在它的讨论串都结束后被唤醒一次，并防止反复唤醒；忘了回报的讨论串会被提醒一次；讨论串留在后台的任务结束后补交的回报，也会送到主对话。
 - **并行和隔离**：最多 3 个讨论串同时运行。会改文件的讨论串在自己的 git worktree 和分支（`dsh-threads/<n>-<id>`）里工作，不碰项目文件夹；你要求时主对话才合并，`/thread cleanup` 清理做完的 worktree。
@@ -20,13 +20,13 @@
 
 - **macOS 桌面版**：主要的开发和测试平台，全部功能都实测过。
 - **Windows 桌面版（x64）**：实测过两轮。项目、讨论串、worktree、清理、审批沿用、停止、归档和完整流程都正常。需要先装 [Git for Windows](https://git-scm.com/download/win)；仓库路径很深时，见下面“排错”里的长路径。DeepSeek Harness 自己的 Windows 沙箱有时给不了项目文件夹写权限（`SetNamedSecurityInfoW failed (Win32 5)`），这时讨论串的终端命令要你一次性批准提权。桌面通知和英文界面还没在 Windows 上验证。
-- **Linux**：DeepSeek Harness 没有 Linux 桌面版；Web 版在 Linux 上没测过。
-- **Web 版**（`--profile web`）：在 macOS 上用过，没做完整测试。
+- **Web 版**（`--profile web`）：在 Linux（0.2.1-rc.2、0.2.2-rc.5、0.2.3-alpha.3）和 macOS 上实测过，包含页面内浏览选目录、Git 初始化、worktree 恢复、审批沿用和后台任务补交回报。
+- **Linux**：DeepSeek Harness 没有 Linux 桌面版；使用上面的 Web 版。
 - 单元测试在 Linux、macOS 和 Windows 的 CI 上都跑。
 
 ## 安装
 
-需要 DeepSeek Harness **0.2.x**（桌面版或 Web 版；在 0.2.1-rc.2、0.2.1-rc.3 和 0.2.2-rc.1 上测试过）和它的 `dsh` 命令行。桌面版在应用菜单的"管理 dsh 命令…"里设置；没有这个命令时，可以用 npm 上和你的 DeepSeek Harness 同版本的命令行，例如 `npx -y @deepseek-ai/dsh@0.2.1-rc.2 plugin --profile web add @kyf-eng/dsh-threads`。
+需要 DeepSeek Harness **0.2.x**（桌面版或 Web 版；在 0.2.1-rc.2 至 0.2.3-alpha.3 上测试过）和它的 `dsh` 命令行。桌面版在应用菜单的"管理 dsh 命令…"里设置；没有这个命令时，可以用 npm 上和你的 DeepSeek Harness 同版本的命令行，例如 `npx -y @deepseek-ai/dsh@0.2.1-rc.2 plugin --profile web add @kyf-eng/dsh-threads`。
 
 1. 完全退出 DeepSeek Harness（macOS 上按 ⌘Q；有菜单栏或托盘图标的，也要从那里退出）。
 2. 把插件加到你的 profile：
@@ -35,7 +35,7 @@
    dsh plugin --profile desktop add @kyf-eng/dsh-threads
    ```
 
-   以后升级也是这一条命令（从 0.1.0-rc.7 及以后的预发布版升级到正式版也一样，项目和讨论串都保留）。Web 版用 `--profile web`。要装某个版本，在包名后面加 `@版本号`（例如 `@kyf-eng/dsh-threads@0.1.0`）；不想走 npm，也可以填 [Releases](https://github.com/Kyf-eng/dsh-threads/releases) 里那个 `.tgz` 的地址。
+   以后升级也是这一条命令（从 0.1.0-rc.7 及以后的预发布版升级到正式版也一样，项目和讨论串都保留）。Web 版用 `--profile web`。要装某个版本，在包名后面加 `@版本号`（例如 `@kyf-eng/dsh-threads@0.3.0`）；不想走 npm，也可以填 [Releases](https://github.com/Kyf-eng/dsh-threads/releases) 里那个 `.tgz` 的地址。
 3. 启动 DeepSeek Harness，左侧出现"项目"。
 
 卸载：`dsh plugin --profile desktop remove @kyf-eng/dsh-threads`（0.1.0-rc.6 及更早的版本叫 `@fky/dsh-threads`）。
@@ -48,7 +48,7 @@
 2. 在项目主对话里让它在后台做事（"开个讨论串去……"）。也可以输入 `/thread <任务>`，或 `/thread -w <任务>` 开一个有独立 worktree 的讨论串。
 3. 点讨论串卡片，在右侧打开它，可以直接聊；运行中可以点"停止"（或 `/thread stop <n>`），做完了点"标记已解决"，不再需要的可以归档（已归档的单独列在最下面，可以取消归档）。
 4. 模型提出建议时，在输入框上方的卡片里开始一个、全部开始或都不要。
-5. worktree 讨论串的改动在它自己的分支上。自己合并或让主对话合并，然后 `/thread cleanup`（再 `/thread cleanup confirm`）。
+5. worktree 讨论串的改动在它自己的分支上。自己合并或让主对话合并，然后 `/thread cleanup`（再 `/thread cleanup confirm`）。如果清理后还要在那个讨论串里接着聊，按卡片提示点"切回项目目录"（或 `/thread restore confirm`）后再发送。
 
 ## 配置
 

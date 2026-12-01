@@ -3354,35 +3354,8 @@ async function stopThread(threadId) {
 	threadsRevision.bump();
 }
 // src/client/SidebarProjects.tsx
-let anchor = null;
-const anchorListeners = /* @__PURE__ */ new Set();
-function setAnchor(next) {
-	if (next?.nav === anchor?.nav && next?.wide === anchor?.wide) return;
-	anchor = next;
-	for (const listener of anchorListeners) listener();
-}
-const subscribeAnchor = (listener) => {
-	anchorListeners.add(listener);
-	return () => {
-		anchorListeners.delete(listener);
-	};
-};
-/** For our "Projects" panel icon, which DSH renders inside the sidebar's panel <nav> (16px wide, 18px as a rail). */
-function useSidebarAnchor(size) {
-	const ref = (0, react.useRef)(null);
-	(0, react.useLayoutEffect)(() => {
-		const nav = ref.current?.closest("nav");
-		if (!(nav instanceof HTMLElement)) return;
-		setAnchor({
-			nav,
-			wide: size < 18
-		});
-		return () => {
-			if (anchor?.nav === nav) setAnchor(null);
-		};
-	}, [size]);
-	return ref;
-}
+const WORKSPACE_SLOT = "[data-slot=\"sidebar\"] [data-slot=\"sidebar.workspaces\"]";
+const COLLAPSED_SIDEBAR = "data-sidebar-collapsed";
 /** The session DSH highlights: the one its main view holds, unless a panel is open. */
 function useCurrentSession(props) {
 	const panelActive = props.usePanelInfo((info) => info.activePanelId !== null);
@@ -3407,27 +3380,34 @@ function useHideProjectWorkspaces(props) {
 		current
 	]);
 }
-/**
-* The `shell.overlay` entry: keeps the section's container right after the panel <nav>, and the
-* workspace list free of project-only workspaces.
-*/
+/** Keep the project section above Workspaces in the expanded sidebar. */
 function SidebarProjectsHost(props) {
 	useHideProjectWorkspaces(props);
-	const current = (0, react.useSyncExternalStore)(subscribeAnchor, () => anchor);
 	const [container, setContainer] = (0, react.useState)(null);
 	(0, react.useLayoutEffect)(() => {
-		if (current === null || !current.wide) {
-			setContainer(null);
-			return;
-		}
 		const element = document.createElement("div");
 		element.className = "dsht-side";
-		current.nav.after(element);
-		setContainer(element);
+		const visibleSlot = `${WORKSPACE_SLOT}:not([${COLLAPSED_SIDEBAR}] *)`;
+		let slot = null;
+		const sync = () => {
+			if (slot?.isConnected && slot.previousElementSibling === element && slot.matches(visibleSlot)) return;
+			slot = document.querySelector(visibleSlot);
+			if (slot === null) element.remove();
+			else slot.before(element);
+			setContainer(slot === null ? null : element);
+		};
+		const observer = new MutationObserver(sync);
+		observer.observe(document.body, {
+			childList: true,
+			subtree: true,
+			attributeFilter: [COLLAPSED_SIDEBAR]
+		});
+		sync();
 		return () => {
+			observer.disconnect();
 			element.remove();
 		};
-	}, [current]);
+	}, []);
 	return container === null ? null : (0, react_dom.createPortal)(/* @__PURE__ */ (0, react_jsx_runtime.jsx)(SidebarProjects, { ...props }), container);
 }
 const COLLAPSED_KEY = "dsh-threads.sidebar.projects.collapsed";
@@ -3883,7 +3863,9 @@ body,[class*="dsht-"]{
    the host's variables, with the 0.2.1 values as fallbacks, so the icons, titles and the "+" line up
    with the workspace list on both. */
 .dsht-panel-icon{display:inline-flex}
-.dsht-side{flex:none;display:flex;flex-direction:column;min-height:0;max-height:42%;margin-bottom:4px}
+.dsht-side{flex:none;display:flex;flex-direction:column;min-height:0;min-width:0;max-height:42%;margin:0 var(--dsh-sidebar-inline-padding,12px) 4px 0}
+/* Newer DSH routes wheel events through its own scrollport. Keep project rows in that scroll flow. */
+[data-sidebar-scrollport] .dsht-side{max-height:none;margin-right:0}
 .dsht-side-head{box-sizing:border-box;flex:none;display:flex;align-items:center;gap:4px;height:36px;margin:2px calc(8px - var(--dsh-sidebar-inline-padding,12px)) 4px 0;padding-left:calc(var(--dsh-sidebar-row-padding,5px) - 1px);color:var(--dsw-alias-label-tertiary)}
 .dsht-side-label{flex:1;min-width:0;display:inline-flex;align-items:center;gap:4px;height:28px;padding:0;border:0;background:none;color:inherit;font:inherit;font-size:14px;line-height:20px;text-align:left;cursor:pointer}
 .dsht-side-label svg{flex:none;opacity:0;transition:opacity .12s var(--dsht-ease),transform .15s var(--dsht-ease)}
@@ -3892,6 +3874,7 @@ body,[class*="dsht-"]{
 .dsht-side-icon{flex:none;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:var(--dsw-radius-sm,6px);background:none;color:var(--dsw-alias-label-secondary);cursor:pointer}
 .dsht-side-icon:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dsht-side-list{display:flex;flex-direction:column;min-height:0;overflow-y:auto}
+[data-sidebar-scrollport] .dsht-side-list{overflow:visible}
 .dsht-side-row{box-sizing:border-box;flex:none;display:flex;align-items:center;height:32px;padding:0 calc(20px - var(--dsh-sidebar-inline-padding,12px));border-radius:var(--dsw-radius-md,10px);color:var(--dsw-alias-label-primary);cursor:pointer;user-select:none}
 .dsht-side-row:hover,.dsht-side-row.is-selected,.dsht-side-row.is-menu-open{background:var(--dsw-alias-interactive-bg-hover)}
 .dsht-side-row:focus-visible{outline:2px solid var(--dsht-ring);outline-offset:-2px}
@@ -4053,8 +4036,8 @@ body,[class*="dsht-"]{
    squeezes the workspace area to zero there. Keep this section small but usable — the header plus
    about one row, with the list scrolling internally — instead of letting it eat the drawer. */
 @media (pointer:coarse) and (max-height:520px){
-  .dsht-side{flex:0 1 auto;min-height:76px;max-height:120px;overflow:hidden}
-  .dsht-side-list{flex:1 1 auto}
+  .dsht-side:not([data-sidebar-scrollport] *){flex:0 1 auto;min-height:76px;max-height:120px;overflow:hidden}
+  .dsht-side-list:not([data-sidebar-scrollport] *){flex:1 1 auto}
 }
 `;
 /** Add the stylesheet; returns a disposer that removes it. */
@@ -4428,9 +4411,7 @@ const inject = [
 	"uiConversation"
 ];
 function PanelIcon({ size }) {
-	const ref = useSidebarAnchor(size);
 	return /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
-		ref,
 		className: "dsht-panel-icon",
 		children: /* @__PURE__ */ (0, react_jsx_runtime.jsx)(ProjectsIcon, { size })
 	});
@@ -4631,15 +4612,22 @@ function apply(root) {
 		locale: NS,
 		inject: (sessionId) => ({ sessionId })
 	}, ProposalsDock));
-	ctx.effect(() => syncKinds(ctx.uiSession.sessionStatus), "dsh-threads: session kinds");
-	ctx.effect(() => startNotifications({
-		status: ctx.uiSession.sessionStatus,
-		openSession,
-		openThread,
-		t
-	}), "dsh-threads: notifications");
 	const publishResolved = ctx.uiSession.registerPendingInteraction(() => 0);
-	ctx.effect(() => syncResolved(publishResolved, ctx.uiSession.sessionStatus), "dsh-threads: resolved threads");
+	const watchStatus = (scope, status) => {
+		scope.effect(() => syncKinds(status), "dsh-threads: session kinds");
+		scope.effect(() => startNotifications({
+			status,
+			openSession,
+			openThread,
+			t
+		}), "dsh-threads: notifications");
+		scope.effect(() => syncResolved(publishResolved, status), "dsh-threads: resolved threads");
+	};
+	if ("sessionStatus" in ctx.uiSession) watchStatus(ctx, ctx.uiSession.sessionStatus);
+	else root.inject(["uiSession.sessionStatus"], (child) => {
+		const scope = child;
+		watchStatus(scope, scope.uiSession.sessionStatus);
+	});
 	ctx.slots.inject("conversation.composer", () => ctx.slots.register({
 		name: "conversation.composer",
 		select: ({ pendingInteraction }) => pendingInteraction?.kind === "dsh-threads-resolved" ? pendingInteraction : null,

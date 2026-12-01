@@ -20,7 +20,7 @@ import { MakeProjectMenuItem } from './MakeProjectMenuItem.tsx'
 import { type ListDirectory, pickerUnavailable } from './picker.ts'
 import { ProjectsPage } from './ProjectsPage.tsx'
 import { RESOLVED_KIND, type ResolvedInteraction, syncResolved } from './resolved.ts'
-import { SidebarProjectsHost, useSidebarAnchor } from './SidebarProjects.tsx'
+import { SidebarProjectsHost } from './SidebarProjects.tsx'
 import { injectStyles } from './styles.ts'
 import { ResolvedComposer, THREAD_CONVERSATION_SLOT, ThreadChatTab, ThreadConversation } from './ThreadChatTab.tsx'
 import { ThreadsHeaderAction, ThreadsListTab } from './ThreadsList.tsx'
@@ -95,10 +95,8 @@ interface ClientContext {
   }
 }
 
-function PanelIcon({ size }: { size: number; active: boolean }) {
-  // Also marks the sidebar's panel <nav>, after which the "Projects" section is placed.
-  const ref = useSidebarAnchor(size)
-  return <span ref={ref} className="dsht-panel-icon"><ProjectsIcon size={size} /></span>
+function PanelIcon({ size }: { size: number }) {
+  return <span className="dsht-panel-icon"><ProjectsIcon size={size} /></span>
 }
 
 function waitForAbort(signal: AbortSignal): Promise<void> {
@@ -250,12 +248,22 @@ export function apply(root: Context): void {
     { name: 'conversation.input.dock', id: 'dsh-threads-proposals', order: 15, locale: NS, inject: (sessionId: string) => ({ sessionId }) },
     ProposalsDock as ComponentType<never>,
   ))
-  ctx.effect(() => syncKinds(ctx.uiSession.sessionStatus), 'dsh-threads: session kinds')
-  ctx.effect(() => startNotifications({ status: ctx.uiSession.sessionStatus, openSession, openThread, t }), 'dsh-threads: notifications')
-
   // Resolved threads: a pending interaction per thread selects ResolvedComposer.
   const publishResolved = ctx.uiSession.registerPendingInteraction(() => 0)
-  ctx.effect(() => syncResolved(publishResolved, ctx.uiSession.sessionStatus), 'dsh-threads: resolved threads')
+  const watchStatus = (scope: ClientContext, status: ClientContext['uiSession']['sessionStatus']) => {
+    scope.effect(() => syncKinds(status), 'dsh-threads: session kinds')
+    scope.effect(() => startNotifications({ status, openSession, openThread, t }), 'dsh-threads: notifications')
+    scope.effect(() => syncResolved(publishResolved, status), 'dsh-threads: resolved threads')
+  }
+  if ('sessionStatus' in ctx.uiSession) {
+    watchStatus(ctx, ctx.uiSession.sessionStatus)
+  } else {
+    // DSH 0.2.3 split the status table into a separately injected service.
+    root.inject(['uiSession.sessionStatus'], (child) => {
+      const scope = child as unknown as ClientContext
+      watchStatus(scope, scope.uiSession.sessionStatus)
+    })
+  }
   ctx.slots.inject('conversation.composer', () => ctx.slots.register(
     {
       name: 'conversation.composer',

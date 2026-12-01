@@ -1,11 +1,9 @@
 // The sidebar's "Projects" section, as in Claude: one row per project, opening its main
 // conversation, above DSH's workspace list (which no longer lists project sessions, kinds.ts).
-// DSH has no slot for a sidebar section, and 'sidebar.workspaces' cannot be wrapped (its child
-// slots may be declared only once), so the section is portalled into the sidebar right after the
-// panel rows: our "Projects" panel icon marks that <nav>, and an always-mounted entry in
-// 'shell.overlay' renders the portal. Without the mark (DSH changed), nothing renders.
+// DSH has no slot for another sidebar section. The shell overlay portals the section into the
+// workspace region, before the host's own workspace slot, leaving that slot and its children intact.
 import { IconChevronDownOutlineRegular, IconPinFillRegular } from '@deepseek-ai/dsh-client-ui-primitives'
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useLayoutEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { projectsStore, type ProjectView, useProjects } from './api.ts'
 import { ThreadGlyph } from './glyphs.tsx'
@@ -27,37 +25,8 @@ import { ProjectMenu, useProjectActions } from './ProjectActions.tsx'
 import { sameList } from './ProjectsPage.tsx'
 import { type Live, threadsRevision, useLive, type UseStatus } from './threads.ts'
 
-interface Anchor {
-  nav: HTMLElement
-  /** False while the sidebar is a rail of icons. */
-  wide: boolean
-}
-
-let anchor: Anchor | null = null
-const anchorListeners = new Set<() => void>()
-
-function setAnchor(next: Anchor | null): void {
-  if (next?.nav === anchor?.nav && next?.wide === anchor?.wide) return
-  anchor = next
-  for (const listener of anchorListeners) listener()
-}
-
-const subscribeAnchor = (listener: () => void) => {
-  anchorListeners.add(listener)
-  return () => { anchorListeners.delete(listener) }
-}
-
-/** For our "Projects" panel icon, which DSH renders inside the sidebar's panel <nav> (16px wide, 18px as a rail). */
-export function useSidebarAnchor(size: number) {
-  const ref = useRef<HTMLSpanElement>(null)
-  useLayoutEffect(() => {
-    const nav = ref.current?.closest('nav')
-    if (!(nav instanceof HTMLElement)) return
-    setAnchor({ nav, wide: size < 18 })
-    return () => { if (anchor?.nav === nav) setAnchor(null) }
-  }, [size])
-  return ref
-}
+const WORKSPACE_SLOT = '[data-slot="sidebar"] [data-slot="sidebar.workspaces"]'
+const COLLAPSED_SIDEBAR = 'data-sidebar-collapsed'
 
 interface WorkspaceSnapshot {
   items: readonly (WorkspaceOption & { sessionIds: readonly string[] })[]
@@ -101,25 +70,31 @@ function useHideProjectWorkspaces(props: SidebarProjectsProps): void {
   }, [workspaces, archived, sessions, mains, threads, current])
 }
 
-/**
- * The `shell.overlay` entry: keeps the section's container right after the panel <nav>, and the
- * workspace list free of project-only workspaces.
- */
+/** Keep the project section above Workspaces in the expanded sidebar. */
 export function SidebarProjectsHost(props: SidebarProjectsProps) {
   useHideProjectWorkspaces(props)
-  const current = useSyncExternalStore(subscribeAnchor, () => anchor)
   const [container, setContainer] = useState<HTMLElement | null>(null)
   useLayoutEffect(() => {
-    if (current === null || !current.wide) {
-      setContainer(null)
-      return
-    }
     const element = document.createElement('div')
     element.className = 'dsht-side'
-    current.nav.after(element)
-    setContainer(element)
-    return () => { element.remove() }
-  }, [current])
+    const visibleSlot = `${WORKSPACE_SLOT}:not([${COLLAPSED_SIDEBAR}] *)`
+    let slot: HTMLElement | null = null
+    const sync = () => {
+      // Most mutations are conversation or list updates. Keep the portal in place for those.
+      if (slot?.isConnected && slot.previousElementSibling === element && slot.matches(visibleSlot)) return
+      slot = document.querySelector<HTMLElement>(visibleSlot)
+      if (slot === null) element.remove()
+      else slot.before(element)
+      setContainer(slot === null ? null : element)
+    }
+    const observer = new MutationObserver(sync)
+    observer.observe(document.body, { childList: true, subtree: true, attributeFilter: [COLLAPSED_SIDEBAR] })
+    sync()
+    return () => {
+      observer.disconnect()
+      element.remove()
+    }
+  }, [])
   return container === null ? null : createPortal(<SidebarProjects {...props} />, container)
 }
 

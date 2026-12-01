@@ -13,7 +13,8 @@
 // centred-card branch on every device.
 import { Button, IconChevronDownOutlineRegular, Menu, MenuItemButton, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useRef, useState } from 'react'
-import { callHost, refreshProjects, type ProjectView } from './api.ts'
+import { callHost, refreshProjects, type CreatedProject, type ProjectView } from './api.ts'
+import { offerGitInit } from './GitInitCard.tsx'
 import { FolderIcon } from './icons.tsx'
 import type { Translate } from './locale.ts'
 import { CloseIcon } from './ui.tsx'
@@ -113,7 +114,7 @@ export function NewProjectDialog({ open, initialFolder, onClose, onCreated, work
     setError(null)
     const mine = generation.current
     try {
-      const project = await callHost<ProjectView>('projects.create', { title: effectiveTitle, folder: folderPath })
+      const project = await callHost<CreatedProject>('projects.create', { title: effectiveTitle, folder: folderPath })
       await refreshProjects()
       // Dismissed meanwhile (and maybe opened again): the project exists and the list shows it,
       // but this answer must not close or navigate the dialog the user is looking at now.
@@ -121,6 +122,7 @@ export function NewProjectDialog({ open, initialFolder, onClose, onCreated, work
       setBusy(false)
       setRecentOpen(false)
       onClose()
+      offerGitInit(project)
       onCreated(project)
     } catch (failure) {
       if (generation.current !== mine) return

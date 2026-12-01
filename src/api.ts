@@ -122,6 +122,7 @@ export function apiHandlers(deps: {
     ping: () => ({ ok: true, plugin }),
     'projects.list': () => projects.list(),
     'projects.create': (payload) => projects.create(parse(createInput, payload)),
+    'projects.initializeGit': (payload) => projects.initializeGit(parse(idInput.strict(), payload).id),
     'projects.update': (payload) => {
       const { id, ...patch } = parse(updateInput, payload)
       return projects.update(id, patch)

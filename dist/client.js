@@ -49,32 +49,32 @@ let state = {
 	projects: [],
 	error: null
 };
-const listeners$2 = /* @__PURE__ */ new Set();
+const listeners$3 = /* @__PURE__ */ new Set();
 let inflight = null;
-function publish$1(next) {
+function publish$2(next) {
 	state = next;
-	for (const listener of listeners$2) listener();
+	for (const listener of listeners$3) listener();
 }
 const projectsStore = {
 	getSnapshot: () => state,
 	subscribe(listener) {
-		listeners$2.add(listener);
+		listeners$3.add(listener);
 		return () => {
-			listeners$2.delete(listener);
+			listeners$3.delete(listener);
 		};
 	},
 	/** Reload from the host; concurrent calls share one request. */
 	refresh() {
 		if (inflight !== null) return inflight;
-		if (state.status === "idle") publish$1({
+		if (state.status === "idle") publish$2({
 			...state,
 			status: "loading"
 		});
-		inflight = callHost("projects.list").then((projects) => publish$1({
+		inflight = callHost("projects.list").then((projects) => publish$2({
 			status: "ready",
 			projects,
 			error: null
-		})).catch((error) => publish$1({
+		})).catch((error) => publish$2({
 			...state,
 			status: "error",
 			error: error instanceof Error ? error.message : String(error)
@@ -383,16 +383,16 @@ function BellIcon(props) {
 // src/client/threads.ts
 /** Bumped after any change this browser makes (resolve, reopen), so panes reload. */
 let revision = 0;
-const listeners$1 = /* @__PURE__ */ new Set();
+const listeners$2 = /* @__PURE__ */ new Set();
 const threadsRevision = {
 	bump() {
 		revision += 1;
-		for (const listener of listeners$1) listener();
+		for (const listener of listeners$2) listener();
 	},
 	subscribe(listener) {
-		listeners$1.add(listener);
+		listeners$2.add(listener);
 		return () => {
-			listeners$1.delete(listener);
+			listeners$2.delete(listener);
 		};
 	},
 	get: () => revision
@@ -519,7 +519,7 @@ let kinds = {
 	mains: /* @__PURE__ */ new Map(),
 	hiddenWorkspaces: /* @__PURE__ */ new Set()
 };
-const listeners = /* @__PURE__ */ new Set();
+const listeners$1 = /* @__PURE__ */ new Set();
 const rowSelector = (kind, id) => `[data-row-key="${kind}:${id.replace(/["\\]/g, "\\$&")}"]`;
 /** The "Projects" section's rows: active projects, pinned first, then by latest activity. */
 function sidebarProjects(projects) {
@@ -553,10 +553,10 @@ function writeSidebarCss(next) {
 	}
 	tag.textContent = sidebarCss(next);
 }
-function publish(next) {
+function publish$1(next) {
 	kinds = next;
 	writeSidebarCss(next);
-	for (const listener of listeners) listener();
+	for (const listener of listeners$1) listener();
 }
 /** How long after a session stops the host has surely settled its thread record. */
 const SETTLE_MS = 1500;
@@ -572,7 +572,7 @@ function syncKinds(status) {
 	let settle;
 	const load = async () => {
 		const next = await callHost("sessions.kinds").catch(() => void 0);
-		if (!disposed && next !== void 0) publish({
+		if (!disposed && next !== void 0) publish$1({
 			...kinds,
 			threads: new Set(next.threads),
 			mains: new Map(next.mains.map(({ id, ...main }) => [id, main]))
@@ -611,7 +611,7 @@ function syncKinds(status) {
 /** Set by the sidebar's projects section, which reads DSH's workspace and session lists. */
 function setHiddenWorkspaces(ids) {
 	if (ids.length === kinds.hiddenWorkspaces.size && ids.every((id) => kinds.hiddenWorkspaces.has(id))) return;
-	publish({
+	publish$1({
 		...kinds,
 		hiddenWorkspaces: new Set(ids)
 	});
@@ -619,9 +619,9 @@ function setHiddenWorkspaces(ids) {
 /** Thread counts and states per main conversation, for the sidebar's project rows. */
 function useKinds() {
 	return (0, react.useSyncExternalStore)((listener) => {
-		listeners.add(listener);
+		listeners$1.add(listener);
 		return () => {
-			listeners.delete(listener);
+			listeners$1.delete(listener);
 		};
 	}, () => kinds);
 }
@@ -1165,6 +1165,104 @@ function ProposalsDock({ sessionId, useSessionStatus, t }) {
 		]
 	});
 }
+// src/client/GitInitCard.tsx
+let offer = null;
+const listeners = /* @__PURE__ */ new Set();
+const shown = /* @__PURE__ */ new Set();
+function publish(next) {
+	offer = next;
+	for (const listener of listeners) listener();
+}
+function offerGitInit(project) {
+	if (project.gitState !== "non-git" || shown.has(project.id)) return;
+	shown.add(project.id);
+	publish(project);
+}
+function subscribe(listener) {
+	listeners.add(listener);
+	return () => {
+		listeners.delete(listener);
+	};
+}
+function GitInitPrompt({ t }) {
+	const project = (0, react.useSyncExternalStore)(subscribe, () => offer);
+	if (project === null) return null;
+	return /* @__PURE__ */ (0, react_jsx_runtime.jsx)(GitInitCard, {
+		project,
+		t
+	}, project.id);
+}
+function GitInitCard({ project, t }) {
+	const [state, setState] = (0, react.useState)("offer");
+	const [error, setError] = (0, react.useState)(null);
+	const [busy, setBusy] = (0, react.useState)(false);
+	const inFlight = (0, react.useRef)(false);
+	const dismiss = () => {
+		if (offer?.id === project.id) publish(null);
+	};
+	const initialize = async () => {
+		if (inFlight.current) return;
+		inFlight.current = true;
+		setBusy(true);
+		setError(null);
+		try {
+			setState(await callHost("projects.initializeGit", { id: project.id }));
+		} catch (failure) {
+			setError(failure instanceof Error ? failure.message : String(failure));
+		} finally {
+			inFlight.current = false;
+			setBusy(false);
+		}
+	};
+	return /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("section", {
+		className: "dsht-card dsht-git-init",
+		"aria-label": t("git.title"),
+		"aria-busy": busy,
+		children: [
+			/* @__PURE__ */ (0, react_jsx_runtime.jsx)(CardHead, {
+				icon: /* @__PURE__ */ (0, react_jsx_runtime.jsx)(BranchIcon, {}),
+				trailing: /* @__PURE__ */ (0, react_jsx_runtime.jsx)(Pill, {
+					icon: /* @__PURE__ */ (0, react_jsx_runtime.jsx)(CloseIcon, {}),
+					label: t("common.close"),
+					onClick: dismiss
+				}),
+				children: t("git.title")
+			}),
+			/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+				className: "dsht-git-body",
+				children: [
+					/* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+						className: "dsht-mono",
+						children: project.folder
+					}),
+					/* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+						"aria-live": "polite",
+						children: t(state === "offer" ? "git.hint" : state === "repository" ? "git.ready" : "git.firstCommit")
+					}),
+					error === null ? null : /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
+						className: "dsht-error",
+						role: "alert",
+						children: error
+					})
+				]
+			}),
+			state === "offer" ? /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", {
+				className: "dsht-card-foot",
+				children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)(Pill, {
+					onClick: dismiss,
+					children: t("git.later")
+				}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)(Pill, {
+					primary: true,
+					disabled: busy,
+					onClick: () => {
+						initialize();
+					},
+					children: t("git.initialize")
+				})]
+			}) : null
+		]
+	});
+}
 // src/client/RestoreDirectoryDock.tsx
 function RestoreDirectoryDock({ sessionId, useSessionStatus, t }) {
 	return sessionId === void 0 ? null : /* @__PURE__ */ (0, react_jsx_runtime.jsx)(DirectoryRecovery, {
@@ -1449,6 +1547,12 @@ const zh = {
 	"directory.unavailable": "此讨论串的 worktree 已不可用",
 	"directory.switch": "切回项目目录",
 	"directory.hint": "确认后可在下方目录继续。请重新发送此前未执行的消息。",
+	"git.title": "项目 Git 仓库",
+	"git.hint": "初始化后，这个项目就可以用 Git 管理改动。",
+	"git.initialize": "初始化 Git 仓库",
+	"git.later": "暂不初始化",
+	"git.ready": "这个目录已由 Git 管理。",
+	"git.firstCommit": "Git 仓库已就绪。创建 worktree 前需要先提交一次。",
 	"new.title": "新建项目",
 	"new.name": "名称",
 	"new.namePlaceholder": "例如：Vetoarc",
@@ -1610,6 +1714,12 @@ const en = {
 	"directory.unavailable": "This thread’s worktree is unavailable",
 	"directory.switch": "Switch to project folder",
 	"directory.hint": "Confirm to continue working in the folder below, then resend any message that did not run.",
+	"git.title": "Project Git repository",
+	"git.hint": "Initialize a repository to track changes in this project.",
+	"git.initialize": "Initialize Git repository",
+	"git.later": "Not now",
+	"git.ready": "Git already manages this folder.",
+	"git.firstCommit": "The Git repository is ready. Make your first commit before creating a worktree.",
 	"new.title": "New project",
 	"new.name": "Name",
 	"new.namePlaceholder": "e.g. Vetoarc",
@@ -1761,12 +1871,12 @@ function MakeProjectMenuItem({ sessionId, displayTitle, useMenuOpenState, t, sho
 		callHost("projects.create", {
 			title: displayTitle,
 			fromSessionId: sessionId
-		}).then(() => {
+		}).then(async (project) => {
 			threadsRevision.bump();
-			return refreshProjects();
-		}).then(() => {
+			await refreshProjects();
 			setMenuOpen(false);
 			showProjects();
+			offerGitInit(project);
 		}).catch((failure) => setError(failure instanceof Error ? failure.message : String(failure))).finally(() => setBusy(false));
 	};
 	return /* @__PURE__ */ (0, react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [error === null ? null : /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
@@ -1873,6 +1983,7 @@ function NewProjectDialog({ open, initialFolder, onClose, onCreated, workspaces,
 			setBusy(false);
 			setRecentOpen(false);
 			onClose();
+			offerGitInit(project);
 			onCreated(project);
 		} catch (failure) {
 			if (generation.current !== mine) return;
@@ -3419,6 +3530,9 @@ body,[class*="dsht-"]{
 .dsht-card{box-sizing:border-box;max-width:640px;margin:8px 0;padding:4px;border:1px solid var(--dsht-line);border-radius:14px;background:var(--dsw-alias-bg-layer-1);box-shadow:0 1px 2px rgba(0,0,0,.04);font-size:13px}
 .dsht-replies{margin-top:10px;width:fit-content;min-width:min(100%,300px)}
 .dsht-card-foot{display:flex;justify-content:flex-end;gap:6px;margin-top:2px;padding:8px 8px 6px;border-top:1px solid var(--dsht-line)}
+.dsht-git-init{position:fixed;z-index:30;inset-inline-end:16px;bottom:max(16px,env(safe-area-inset-bottom));width:min(400px,calc(100vw - 32px));margin:0;box-shadow:0 4px 24px rgba(0,0,0,.13)}
+.dsht-git-init .dsht-card-foot{flex-wrap:wrap}
+.dsht-git-body{display:grid;gap:6px;padding:4px 10px 10px;overflow-wrap:anywhere}
 .dsht-brief{padding-bottom:8px}
 .dsht-brief-text{display:block;width:100%;padding:2px 10px;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;line-height:20px;text-align:left;white-space:pre-wrap;overflow-wrap:anywhere;cursor:pointer;border-radius:8px}
 .dsht-brief-text:focus-visible{outline:2px solid var(--dsht-ring)}
@@ -4202,6 +4316,11 @@ function apply(root) {
 			closePhoneDrawer
 		})
 	}, SidebarProjectsHost));
+	ctx.slots.inject("shell.overlay", () => ctx.slots.register({
+		name: "shell.overlay",
+		id: "dsh-threads-git-init",
+		locale: NS
+	}, GitInitPrompt));
 	ctx.slots.inject("sidebar.workspaces.session.menu.item", () => ctx.slots.register({
 		name: "sidebar.workspaces.session.menu.item",
 		id: "dsh-threads-make-project",

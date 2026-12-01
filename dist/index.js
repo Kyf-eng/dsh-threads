@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
+import { constants, existsSync, statSync } from "node:fs";
+import { access, lstat, mkdir, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import z$1 from "@deepseek-ai/schemastery";
 import { boundContextSummary, createUserMessage } from "@deepseek-ai/dsh-llm";
@@ -105,6 +105,7 @@ const zh = {
 	modelRefused: (reason) => `主对话没法换成这个模型：${reason}`,
 	archiveWhileRunning: "还有讨论串在运行，等它们结束再归档。",
 	mainBusy: (reason) => `主对话现在没法归档（可能还在运行）：${reason}`,
+	gitInitFailed: (folder, reason) => `无法在 ${folder} 初始化 Git 仓库：${reason}。`,
 	restoreSessionFailed: (id, reason) => `无法恢复会话 ${id}：${reason}。项目仍保留，可以重试。`,
 	deleteWhileRunning: "还有讨论串在运行，等它们结束再删除。",
 	badRequest: (issues) => `请求参数不对：${issues.join("；")}`,
@@ -229,6 +230,7 @@ const en = {
 	modelRefused: (reason) => `The main conversation cannot use this model: ${reason}`,
 	archiveWhileRunning: "Threads are still running; archive the project once they finish.",
 	mainBusy: (reason) => `The main conversation cannot be archived now (it may still be running): ${reason}`,
+	gitInitFailed: (folder, reason) => `Could not initialize Git in ${folder}: ${reason}.`,
 	restoreSessionFailed: (id, reason) => `Could not restore session ${id}: ${reason}. The project is still saved. You can retry.`,
 	deleteWhileRunning: "Threads are still running; delete the project once they finish.",
 	badRequest: (issues) => `Invalid request: ${issues.join("; ")}`,
@@ -281,6 +283,95 @@ function msg() {
 /** One message in every language (to recognize an answer whatever language the question was asked in). */
 function inEveryLanguage(key) {
 	return [zh[key], en[key]];
+}
+// src/project-git.ts
+const codeOf = (error) => error?.code;
+const detailOf = (error) => {
+	return error?.stderr?.trim() || (error instanceof Error ? error.message : String(error));
+};
+async function inspectDirectory(path) {
+	const folder = await realpath(path);
+	if (!(await stat(folder)).isDirectory()) throw new Error(folder);
+	await access(folder, constants.R_OK | constants.X_OK);
+	return folder;
+}
+/** A failed Git discovery can also mean a stale gitfile or a broken .git directory. */
+async function hasGitMarker(folder) {
+	for (let current = folder;; current = dirname(current)) {
+		await access(current, constants.X_OK);
+		try {
+			const marker = join(current, ".git");
+			const info = await lstat(marker);
+			if (current === folder || !info.isDirectory() || (await readdir(marker)).length > 0) return true;
+		} catch (error) {
+			if (codeOf(error) !== "ENOENT") throw error;
+		}
+		if (current === dirname(current)) return false;
+	}
+}
+async function inspectProjectGit(git, path) {
+	try {
+		const folder = await inspectDirectory(path);
+		try {
+			const inside = (await git(folder, ["rev-parse", "--is-inside-work-tree"])).trim();
+			if (inside !== "true" && inside !== "false") return {
+				state: "unknown",
+				reason: inside
+			};
+		} catch (error) {
+			if (codeOf(error) === "ENOENT") {
+				await inspectDirectory(path);
+				return {
+					state: "unavailable",
+					reason: detailOf(error)
+				};
+			}
+			if (codeOf(error) === 128 && /^fatal: not a git repository\b/m.test(detailOf(error)) && !await hasGitMarker(folder)) return { state: "non-git" };
+			return {
+				state: "unknown",
+				reason: detailOf(error)
+			};
+		}
+		try {
+			await git(folder, [
+				"rev-parse",
+				"--verify",
+				"--quiet",
+				"HEAD^{commit}"
+			]);
+			return { state: "repository" };
+		} catch (error) {
+			if (codeOf(error) !== 1) return {
+				state: "unknown",
+				reason: detailOf(error)
+			};
+		}
+		const ref = (await git(folder, [
+			"symbolic-ref",
+			"--quiet",
+			"HEAD"
+		])).trim();
+		try {
+			await git(folder, [
+				"show-ref",
+				"--verify",
+				"--quiet",
+				ref
+			]);
+		} catch (error) {
+			if (codeOf(error) === 1) return { state: "no-commit" };
+			throw error;
+		}
+		return {
+			state: "unknown",
+			reason: ref
+		};
+	} catch (error) {
+		return {
+			state: "unknown",
+			reason: detailOf(error)
+		};
+	}
 }
 // src/report.ts
 const ELLIPSIS = "…";
@@ -344,6 +435,238 @@ function composeNote(thread, report, fallbackText, maxChars, options = {}) {
 	lines.push(m.noteDetails(thread.n));
 	return truncate(lines.join("\n"), maxChars);
 }
+// src/worktree.ts
+const execFileAsync = promisify(execFile);
+/** The system git, with repository hooks off (as DSH's worktree service does) and no prompts. */
+const systemGit = async (cwd, args) => {
+	const env = {
+		...process.env,
+		LC_ALL: "C",
+		GIT_TERMINAL_PROMPT: "0",
+		GIT_DISCOVERY_ACROSS_FILESYSTEM: "1"
+	};
+	for (const key of [
+		"GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_COMMON_DIR",
+		"GIT_CEILING_DIRECTORIES",
+		"GIT_INDEX_FILE",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_NAMESPACE",
+		"GIT_PREFIX",
+		"GIT_QUARANTINE_PATH"
+	]) delete env[key];
+	const { stdout } = await execFileAsync("git", [
+		"-c",
+		"core.hooksPath=/dev/null",
+		...args
+	], {
+		cwd,
+		env,
+		maxBuffer: 1 << 20
+	});
+	return stdout;
+};
+const BRANCH_PREFIX = "dsh-threads/";
+const POOL = [".agents", "worktrees"];
+/** A refusal the model should read (not a bug). */
+var WorktreeError = class extends Error {};
+/** git's own words: the first `error:` or `fatal:` line it wrote, else its first line. */
+function gitSaid(error) {
+	const { stderr } = error;
+	const lines = typeof stderr === "string" ? stderr.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0) : [];
+	return lines.find((line) => /^(error|fatal):/.test(line)) ?? lines[0] ?? "";
+}
+const withoutPrefix = (line) => line.replace(/^(error|fatal):\s*/, "");
+/**
+* Why git could not find the repository: git is not on DSH's PATH (a Windows machine without Git
+* for Windows), the folder is not a repository, or git refused for its own reason (on Windows often
+* "dubious ownership"), which the user needs to read as git wrote it.
+*/
+function notARepository(error, folder) {
+	if (error.code === "ENOENT") return new WorktreeError(msg().gitMissing);
+	const detail = gitSaid(error);
+	if (detail === "" || /not a git repository/i.test(detail)) return new WorktreeError(msg().notARepository(folder));
+	return new WorktreeError(msg().gitFailed(folder, withoutPrefix(detail)));
+}
+/** Why `git worktree add` failed; on Windows most often paths over 260 characters. */
+function checkoutFailed(error, repositoryRoot) {
+	const { stderr } = error;
+	if (typeof stderr === "string" && /filename too long/i.test(stderr)) return new WorktreeError(msg().pathTooLong(repositoryRoot));
+	const detail = gitSaid(error);
+	return new WorktreeError(msg().checkoutFailed(detail === "" ? String(error) : withoutPrefix(detail)));
+}
+/**
+* New branch `dsh-threads/<name>` checked out at `<repo>/.agents/worktrees/dsh-threads-<name>`,
+* from the folder's current HEAD. Uncommitted files in the folder are not carried over. When the
+* folder is a subfolder of the repository (a monorepo package), `subdir` names it, and the thread
+* works in the same subfolder of its checkout (`worktreeFolder`).
+*/
+async function createWorktree(git, folder, name) {
+	let repositoryRoot;
+	let subdir;
+	try {
+		repositoryRoot = (await git(folder, ["rev-parse", "--show-toplevel"])).trim();
+		subdir = (await git(folder, ["rev-parse", "--show-prefix"])).trim().replace(/\/+$/, "");
+	} catch (error) {
+		throw notARepository(error, folder);
+	}
+	let baseCommit;
+	try {
+		baseCommit = (await git(repositoryRoot, [
+			"rev-parse",
+			"--verify",
+			"HEAD^{commit}"
+		])).trim();
+	} catch {
+		throw new WorktreeError(msg().noCommits);
+	}
+	if (subdir.length > 0) try {
+		await git(repositoryRoot, [
+			"cat-file",
+			"-e",
+			`${baseCommit}:${subdir}`
+		]);
+	} catch {
+		throw new WorktreeError(msg().subfolderNotCommitted(subdir));
+	}
+	await preparePool(join(repositoryRoot, ...POOL));
+	const branch = `${BRANCH_PREFIX}${name}`;
+	const path = join(repositoryRoot, ...POOL, `dsh-threads-${name}`);
+	const before = {
+		folder: existsSync(path),
+		branch: await hasBranch(git, repositoryRoot, branch)
+	};
+	try {
+		await git(repositoryRoot, [
+			"worktree",
+			"add",
+			"-b",
+			branch,
+			"--",
+			path,
+			baseCommit
+		]);
+	} catch (error) {
+		await discardFailedCheckout(git, {
+			repositoryRoot,
+			path,
+			branch,
+			baseCommit
+		}, before);
+		throw checkoutFailed(error, repositoryRoot);
+	}
+	return {
+		path,
+		subdir,
+		branch,
+		baseCommit,
+		repositoryRoot,
+		removed: false
+	};
+}
+async function hasBranch(git, repositoryRoot, branch) {
+	try {
+		await git(repositoryRoot, [
+			"rev-parse",
+			"--verify",
+			"--quiet",
+			`refs/heads/${branch}`
+		]);
+		return true;
+	} catch {
+		return false;
+	}
+}
+/**
+* Take back what a failed `worktree add -b` left behind (git keeps the new branch, and may keep the
+* half-filled folder): only what this attempt created, and the branch only while it is still at
+* the commit it was made from.
+*/
+async function discardFailedCheckout(git, worktree, before) {
+	const { repositoryRoot, path, branch, baseCommit } = worktree;
+	if (!before.folder) {
+		await git(repositoryRoot, [
+			"worktree",
+			"remove",
+			"--force",
+			"--",
+			path
+		]).catch(() => void 0);
+		await rm(path, {
+			recursive: true,
+			force: true
+		}).catch(() => void 0);
+		await git(repositoryRoot, ["worktree", "prune"]).catch(() => void 0);
+	}
+	if (before.branch) return;
+	try {
+		if ((await git(repositoryRoot, [
+			"rev-parse",
+			"--verify",
+			"--quiet",
+			`refs/heads/${branch}`
+		])).trim() === baseCommit) await git(repositoryRoot, [
+			"branch",
+			"-D",
+			branch
+		]);
+	} catch {}
+}
+/** Where a worktree thread works: the project folder's counterpart inside its checkout. */
+function worktreeFolder(worktree) {
+	return worktree.subdir.length === 0 ? worktree.path : join(worktree.path, ...worktree.subdir.split("/"));
+}
+/** Create the pool with a `.gitignore` of `*` (as DSH does), keeping an existing one as it is. */
+async function preparePool(pool) {
+	await mkdir(join(pool, ".."), { recursive: true });
+	try {
+		await mkdir(pool);
+	} catch (error) {
+		if (error.code === "EEXIST") return;
+		throw error;
+	}
+	await writeFile(join(pool, ".gitignore"), "*\n", { flag: "wx" });
+}
+/** Remove a thread's checkout, then its branch if it is fully merged. Never forces either. */
+async function removeWorktree(git, worktree) {
+	const { repositoryRoot, path, branch } = worktree;
+	let outcome = "removed";
+	if (existsSync(path)) try {
+		await git(repositoryRoot, [
+			"worktree",
+			"remove",
+			"--",
+			path
+		]);
+	} catch {
+		return {
+			outcome: "dirty",
+			branchKept: true
+		};
+	}
+	else {
+		outcome = "missing";
+		await git(repositoryRoot, ["worktree", "prune"]);
+	}
+	try {
+		await git(repositoryRoot, [
+			"branch",
+			"-d",
+			branch
+		]);
+		return {
+			outcome,
+			branchKept: false
+		};
+	} catch {
+		return {
+			outcome,
+			branchKept: true
+		};
+	}
+}
 // src/projects.ts
 const TITLE_MAX$1 = 60;
 const INSTRUCTIONS_MAX = 4e3;
@@ -366,6 +689,7 @@ var Projects = class {
 	deps;
 	listeners = /* @__PURE__ */ new Set();
 	mutations = /* @__PURE__ */ new Map();
+	gitInitializations = /* @__PURE__ */ new Map();
 	constructor(deps) {
 		this.deps = deps;
 	}
@@ -449,7 +773,42 @@ var Projects = class {
 		};
 		await store.putProject(project);
 		this.changed();
-		return project;
+		const git = await inspectProjectGit(this.deps.git ?? systemGit, project.folder);
+		return {
+			...project,
+			gitState: git.state
+		};
+	}
+	initializeGit(id) {
+		return this.mutate(id, () => {
+			const { folder } = this.require(id);
+			const pending = this.gitInitializations.get(folder);
+			if (pending !== void 0) return pending;
+			const initialization = this.initializeGitInFolder(folder);
+			this.gitInitializations.set(folder, initialization);
+			return initialization.finally(() => {
+				this.gitInitializations.delete(folder);
+			});
+		});
+	}
+	async initializeGitInFolder(folder) {
+		const git = this.deps.git ?? systemGit;
+		let inspection = await inspectProjectGit(git, folder);
+		if (inspection.state === "non-git") {
+			try {
+				await git(folder, [
+					"init",
+					"--template=",
+					"--"
+				]);
+			} catch (error) {
+				throw new ProjectError(msg().gitInitFailed(folder, error instanceof Error ? error.message : String(error)));
+			}
+			inspection = await inspectProjectGit(git, folder);
+		}
+		if (inspection.state === "repository" || inspection.state === "no-commit") return inspection.state;
+		const reason = "reason" in inspection ? inspection.reason : msg().notARepository(folder);
+		throw new ProjectError(msg().gitInitFailed(folder, reason));
 	}
 	require(id) {
 		const project = this.deps.store.project(id);
@@ -739,6 +1098,7 @@ function apiHandlers(deps) {
 		}),
 		"projects.list": () => projects.list(),
 		"projects.create": (payload) => projects.create(parse(createInput, payload)),
+		"projects.initializeGit": (payload) => projects.initializeGit(parse(idInput.strict(), payload).id),
 		"projects.update": (payload) => {
 			const { id, ...patch } = parse(updateInput, payload);
 			return projects.update(id, patch);
@@ -884,223 +1244,6 @@ function metaOf(notes, wake) {
 function summaryOf(notes) {
 	const first = notes[0]?.text.split("\n", 1)[0] ?? "";
 	return notes.length === 1 ? first : msg().reportsSummary(notes.length);
-}
-// src/worktree.ts
-const execFileAsync = promisify(execFile);
-/** The system git, with repository hooks off (as DSH's worktree service does) and no prompts. */
-const systemGit = async (cwd, args) => {
-	const { stdout } = await execFileAsync("git", [
-		"-c",
-		"core.hooksPath=/dev/null",
-		...args
-	], {
-		cwd,
-		env: {
-			...process.env,
-			GIT_TERMINAL_PROMPT: "0"
-		},
-		maxBuffer: 1 << 20
-	});
-	return stdout;
-};
-const BRANCH_PREFIX = "dsh-threads/";
-const POOL = [".agents", "worktrees"];
-/** A refusal the model should read (not a bug). */
-var WorktreeError = class extends Error {};
-/** git's own words: the first `error:` or `fatal:` line it wrote, else its first line. */
-function gitSaid(error) {
-	const { stderr } = error;
-	const lines = typeof stderr === "string" ? stderr.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0) : [];
-	return lines.find((line) => /^(error|fatal):/.test(line)) ?? lines[0] ?? "";
-}
-const withoutPrefix = (line) => line.replace(/^(error|fatal):\s*/, "");
-/**
-* Why git could not find the repository: git is not on DSH's PATH (a Windows machine without Git
-* for Windows), the folder is not a repository, or git refused for its own reason (on Windows often
-* "dubious ownership"), which the user needs to read as git wrote it.
-*/
-function notARepository(error, folder) {
-	if (error.code === "ENOENT") return new WorktreeError(msg().gitMissing);
-	const detail = gitSaid(error);
-	if (detail === "" || /not a git repository/i.test(detail)) return new WorktreeError(msg().notARepository(folder));
-	return new WorktreeError(msg().gitFailed(folder, withoutPrefix(detail)));
-}
-/** Why `git worktree add` failed; on Windows most often paths over 260 characters. */
-function checkoutFailed(error, repositoryRoot) {
-	const { stderr } = error;
-	if (typeof stderr === "string" && /filename too long/i.test(stderr)) return new WorktreeError(msg().pathTooLong(repositoryRoot));
-	const detail = gitSaid(error);
-	return new WorktreeError(msg().checkoutFailed(detail === "" ? String(error) : withoutPrefix(detail)));
-}
-/**
-* New branch `dsh-threads/<name>` checked out at `<repo>/.agents/worktrees/dsh-threads-<name>`,
-* from the folder's current HEAD. Uncommitted files in the folder are not carried over. When the
-* folder is a subfolder of the repository (a monorepo package), `subdir` names it, and the thread
-* works in the same subfolder of its checkout (`worktreeFolder`).
-*/
-async function createWorktree(git, folder, name) {
-	let repositoryRoot;
-	let subdir;
-	try {
-		repositoryRoot = (await git(folder, ["rev-parse", "--show-toplevel"])).trim();
-		subdir = (await git(folder, ["rev-parse", "--show-prefix"])).trim().replace(/\/+$/, "");
-	} catch (error) {
-		throw notARepository(error, folder);
-	}
-	let baseCommit;
-	try {
-		baseCommit = (await git(repositoryRoot, [
-			"rev-parse",
-			"--verify",
-			"HEAD^{commit}"
-		])).trim();
-	} catch {
-		throw new WorktreeError(msg().noCommits);
-	}
-	if (subdir.length > 0) try {
-		await git(repositoryRoot, [
-			"cat-file",
-			"-e",
-			`${baseCommit}:${subdir}`
-		]);
-	} catch {
-		throw new WorktreeError(msg().subfolderNotCommitted(subdir));
-	}
-	await preparePool(join(repositoryRoot, ...POOL));
-	const branch = `${BRANCH_PREFIX}${name}`;
-	const path = join(repositoryRoot, ...POOL, `dsh-threads-${name}`);
-	const before = {
-		folder: existsSync(path),
-		branch: await hasBranch(git, repositoryRoot, branch)
-	};
-	try {
-		await git(repositoryRoot, [
-			"worktree",
-			"add",
-			"-b",
-			branch,
-			"--",
-			path,
-			baseCommit
-		]);
-	} catch (error) {
-		await discardFailedCheckout(git, {
-			repositoryRoot,
-			path,
-			branch,
-			baseCommit
-		}, before);
-		throw checkoutFailed(error, repositoryRoot);
-	}
-	return {
-		path,
-		subdir,
-		branch,
-		baseCommit,
-		repositoryRoot,
-		removed: false
-	};
-}
-async function hasBranch(git, repositoryRoot, branch) {
-	try {
-		await git(repositoryRoot, [
-			"rev-parse",
-			"--verify",
-			"--quiet",
-			`refs/heads/${branch}`
-		]);
-		return true;
-	} catch {
-		return false;
-	}
-}
-/**
-* Take back what a failed `worktree add -b` left behind (git keeps the new branch, and may keep the
-* half-filled folder): only what this attempt created, and the branch only while it is still at
-* the commit it was made from.
-*/
-async function discardFailedCheckout(git, worktree, before) {
-	const { repositoryRoot, path, branch, baseCommit } = worktree;
-	if (!before.folder) {
-		await git(repositoryRoot, [
-			"worktree",
-			"remove",
-			"--force",
-			"--",
-			path
-		]).catch(() => void 0);
-		await rm(path, {
-			recursive: true,
-			force: true
-		}).catch(() => void 0);
-		await git(repositoryRoot, ["worktree", "prune"]).catch(() => void 0);
-	}
-	if (before.branch) return;
-	try {
-		if ((await git(repositoryRoot, [
-			"rev-parse",
-			"--verify",
-			"--quiet",
-			`refs/heads/${branch}`
-		])).trim() === baseCommit) await git(repositoryRoot, [
-			"branch",
-			"-D",
-			branch
-		]);
-	} catch {}
-}
-/** Where a worktree thread works: the project folder's counterpart inside its checkout. */
-function worktreeFolder(worktree) {
-	return worktree.subdir.length === 0 ? worktree.path : join(worktree.path, ...worktree.subdir.split("/"));
-}
-/** Create the pool with a `.gitignore` of `*` (as DSH does), keeping an existing one as it is. */
-async function preparePool(pool) {
-	await mkdir(join(pool, ".."), { recursive: true });
-	try {
-		await mkdir(pool);
-	} catch (error) {
-		if (error.code === "EEXIST") return;
-		throw error;
-	}
-	await writeFile(join(pool, ".gitignore"), "*\n", { flag: "wx" });
-}
-/** Remove a thread's checkout, then its branch if it is fully merged. Never forces either. */
-async function removeWorktree(git, worktree) {
-	const { repositoryRoot, path, branch } = worktree;
-	let outcome = "removed";
-	if (existsSync(path)) try {
-		await git(repositoryRoot, [
-			"worktree",
-			"remove",
-			"--",
-			path
-		]);
-	} catch {
-		return {
-			outcome: "dirty",
-			branchKept: true
-		};
-	}
-	else {
-		outcome = "missing";
-		await git(repositoryRoot, ["worktree", "prune"]);
-	}
-	try {
-		await git(repositoryRoot, [
-			"branch",
-			"-d",
-			branch
-		]);
-		return {
-			outcome,
-			branchKept: false
-		};
-	} catch {
-		return {
-			outcome,
-			branchKept: true
-		};
-	}
 }
 // src/manager.ts
 /** Longest report summary carried on a transcript card. */

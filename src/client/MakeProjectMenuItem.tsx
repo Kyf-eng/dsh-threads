@@ -1,6 +1,7 @@
 import { MenuItemButton } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useState } from 'react'
-import { callHost, refreshProjects } from './api.ts'
+import { callHost, type CreatedProject, refreshProjects } from './api.ts'
+import { offerGitInit } from './GitInitCard.tsx'
 import { ProjectsIcon } from './icons.tsx'
 import { threadsRevision } from './threads.ts'
 import type { Translate } from './locale.ts'
@@ -36,9 +37,14 @@ export function MakeProjectMenuItem({ sessionId, displayTitle, useMenuOpenState,
     if (busy) return
     setBusy(true)
     setError(null)
-    callHost('projects.create', { title: displayTitle, fromSessionId: sessionId })
-      .then(() => { threadsRevision.bump(); return refreshProjects() })
-      .then(() => { setMenuOpen(false); showProjects() })
+    callHost<CreatedProject>('projects.create', { title: displayTitle, fromSessionId: sessionId })
+      .then(async (project) => {
+        threadsRevision.bump()
+        await refreshProjects()
+        setMenuOpen(false)
+        showProjects()
+        offerGitInit(project)
+      })
       .catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
       .finally(() => setBusy(false))
   }

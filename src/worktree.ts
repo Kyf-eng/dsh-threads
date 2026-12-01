@@ -17,9 +17,17 @@ const execFileAsync = promisify(execFile)
 
 /** The system git, with repository hooks off (as DSH's worktree service does) and no prompts. */
 export const systemGit: Git = async (cwd, args) => {
+  const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GIT_DISCOVERY_ACROSS_FILESYSTEM: '1' }
+  // Always discover the repository from the requested directory, even when DSH was
+  // started from a Git hook or another process that exports repository-local settings.
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_CEILING_DIRECTORIES',
+    'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE',
+    'GIT_PREFIX', 'GIT_QUARANTINE_PATH']) {
+    delete env[key]
+  }
   const { stdout } = await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
     cwd,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    env,
     maxBuffer: 1 << 20,
   })
   return stdout

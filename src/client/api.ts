@@ -68,6 +68,8 @@ export interface ProjectView {
   lastActivity: string
 }
 
+export type CreatedProject = ProjectView & { gitState?: 'non-git' | 'repository' | 'no-commit' | 'unavailable' | 'unknown' }
+
 interface ProjectsState {
   status: 'idle' | 'loading' | 'ready' | 'error'
   projects: readonly ProjectView[]

@@ -2,9 +2,11 @@
 // The projects page, the session menu and the /thread gate all go through here.
 import { isAbsolute } from 'node:path'
 import { msg } from './messages.ts'
+import { type GitInspection, inspectProjectGit } from './project-git.ts'
 import { truncate } from './report.ts'
 import type { ThreadStore } from './store.ts'
 import type { ModelChoice, NotifyLevel, ProjectRecord } from './types.ts'
+import { type Git, systemGit } from './worktree.ts'
 
 const TITLE_MAX = 60
 const INSTRUCTIONS_MAX = 4000
@@ -78,7 +80,10 @@ export interface ProjectsDeps {
   isThread: (sessionId: string) => boolean
   now: () => string
   newProjectId: () => string
+  git?: Git
 }
+
+export type CreatedProject = ProjectRecord & { gitState?: GitInspection['state'] }
 
 function cleanTitle(title: string): string {
   const value = truncate(title.trim(), TITLE_MAX)
@@ -106,6 +111,7 @@ const sameModel = (a: ModelChoice | null, b: ModelChoice | null) =>
 export class Projects {
   private readonly listeners = new Set<() => void>()
   private readonly mutations = new Map<string, Promise<unknown>>()
+  private readonly gitInitializations = new Map<string, Promise<'repository' | 'no-commit'>>()
 
   constructor(private readonly deps: ProjectsDeps) {}
 
@@ -144,7 +150,7 @@ export class Projects {
     })
   }
 
-  async create(input: { title: string; workspaceId?: string; folder?: string; fromSessionId?: string; instructions?: string }): Promise<ProjectRecord> {
+  async create(input: { title: string; workspaceId?: string; folder?: string; fromSessionId?: string; instructions?: string }): Promise<CreatedProject> {
     const { store, host, now } = this.deps
     const title = cleanTitle(input.title)
     let workspace: WorkspaceInfo | undefined
@@ -193,7 +199,35 @@ export class Projects {
     }
     await store.putProject(project)
     this.changed()
-    return project
+    const git = await inspectProjectGit(this.deps.git ?? systemGit, project.folder)
+    return { ...project, gitState: git.state }
+  }
+
+  initializeGit(id: string): Promise<'repository' | 'no-commit'> {
+    return this.mutate(id, () => {
+      const { folder } = this.require(id)
+      const pending = this.gitInitializations.get(folder)
+      if (pending !== undefined) return pending
+      const initialization = this.initializeGitInFolder(folder)
+      this.gitInitializations.set(folder, initialization)
+      return initialization.finally(() => { this.gitInitializations.delete(folder) })
+    })
+  }
+
+  private async initializeGitInFolder(folder: string): Promise<'repository' | 'no-commit'> {
+    const git = this.deps.git ?? systemGit
+    let inspection = await inspectProjectGit(git, folder)
+    if (inspection.state === 'non-git') {
+      try {
+        await git(folder, ['init', '--template=', '--'])
+      } catch (error) {
+        throw new ProjectError(msg().gitInitFailed(folder, error instanceof Error ? error.message : String(error)))
+      }
+      inspection = await inspectProjectGit(git, folder)
+    }
+    if (inspection.state === 'repository' || inspection.state === 'no-commit') return inspection.state
+    const reason = 'reason' in inspection ? inspection.reason : msg().notARepository(folder)
+    throw new ProjectError(msg().gitInitFailed(folder, reason))
   }
 
   private require(id: string): ProjectRecord {

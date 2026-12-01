@@ -12,6 +12,7 @@ import { ProjectsIcon } from './icons.tsx'
 import { syncKinds } from './kinds.ts'
 import { startNotifications } from './notify.ts'
 import { ProposalsDock } from './ProposalsDock.tsx'
+import { GitInitPrompt } from './GitInitCard.tsx'
 import { RestoreDirectoryDock } from './RestoreDirectoryDock.tsx'
 import { CommandThreadCard, NoticeCard, TurnThreadsCard } from './ThreadCards.tsx'
 import { en, NS, type Translate, zh } from './locale.ts'
@@ -153,6 +154,10 @@ export function apply(root: Context): void {
   ctx.slots.inject('shell.overlay', () => ctx.slots.register(
     { name: 'shell.overlay', id: 'dsh-threads-sidebar-projects', locale: NS, inject: () => ({ openSession, pinSession, pickFolder, selectPanel: (panelId: string) => ctx.layout.selectPanel(panelId), closePhoneDrawer }) },
     SidebarProjectsHost as ComponentType<never>,
+  ))
+  ctx.slots.inject('shell.overlay', () => ctx.slots.register(
+    { name: 'shell.overlay', id: 'dsh-threads-git-init', locale: NS },
+    GitInitPrompt as ComponentType<never>,
   ))
   ctx.slots.inject('sidebar.workspaces.session.menu.item', () => ctx.slots.register(
     { name: 'sidebar.workspaces.session.menu.item', id: 'dsh-threads-make-project', order: 150, locale: NS, inject: () => ({ showProjects }) },

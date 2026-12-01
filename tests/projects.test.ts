@@ -1,11 +1,15 @@
 import { beforeEach, describe, expect, it } from 'vitest'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apiHandlers } from '../src/api.ts'
 import type { ThreadManager } from '../src/manager.ts'
 import { roleOf } from '../src/roles.ts'
 import { ProjectError, type ProjectHost, Projects } from '../src/projects.ts'
 import { memoryStore, type ThreadStore } from '../src/store.ts'
+import { type Git, systemGit } from '../src/worktree.ts'
 
-function setup() {
+function setup(git?: Git) {
   const store: ThreadStore = memoryStore()
   const created: string[] = []
   const renamed: string[] = []
@@ -63,11 +67,97 @@ function setup() {
     isThread: (id) => threads.has(id),
     now: () => new Date(Date.UTC(2026, 9, 23, 0, 0, clock++)).toISOString(),
     newProjectId: () => `project-${++ids}`,
+    git,
   })
   let changes = 0
   projects.onChange(() => { changes += 1 })
-  return { store, projects, created, renamed, threads, archived, busy, applied, usage, restoreFailures, changes: () => changes }
+  return { store, projects, created, renamed, threads, archived, busy, applied, usage, restoreFailures, workspaces, changes: () => changes }
 }
+
+describe('project Git initialization', () => {
+  it('checks new projects, initializes only on confirmation and deduplicates overlapping requests', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'dsh-threads-git-'))
+    let calls = 0
+    const t = setup(async (cwd, args) => {
+      if (args[0] === 'init') calls += 1
+      return systemGit(cwd, args)
+    })
+    try {
+      await writeFile(join(folder, 'example.txt'), 'unchanged')
+      const project = await t.projects.create({ title: 'A', folder })
+      expect(project.gitState).toBe('non-git')
+      expect(await readdir(folder)).toEqual(['example.txt'])
+      const sameFolder = await t.projects.create({ title: 'B', folder })
+      await expect(Promise.all([
+        t.projects.initializeGit(project.id),
+        t.projects.initializeGit(project.id),
+        t.projects.initializeGit(sameFolder.id),
+      ])).resolves.toEqual(['no-commit', 'no-commit', 'no-commit'])
+      expect(calls).toBe(1)
+      expect(await systemGit(folder, ['status', '--porcelain'])).toBe('?? example.txt\n')
+      expect(await systemGit(folder, ['remote'])).toBe('')
+      expect((await t.projects.create({ title: 'Empty repository', folder })).gitState).toBe('no-commit')
+    } finally {
+      await rm(folder, { recursive: true, force: true })
+    }
+  })
+
+  it('treats a parent repository as managed, including when Git changed before confirmation', async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'dsh-threads-parent-'))
+    const folder = join(parent, 'nested')
+    const t = setup()
+    try {
+      await mkdir(folder)
+      const project = await t.projects.create({ title: 'A', folder })
+      expect(project.gitState).toBe('non-git')
+      await systemGit(parent, ['init', '--template='])
+      await expect(t.projects.initializeGit(project.id)).resolves.toBe('no-commit')
+      expect(await readdir(folder)).toEqual([])
+      await systemGit(parent, ['-c', 'user.email=thread@example.org', '-c', 'user.name=Thread Test', '-c', 'commit.gpgsign=false',
+        'commit', '--allow-empty', '-m', 'baseline'])
+      t.workspaces.set('converted', { id: 'converted', path: folder, sessions: ['converted-session'] })
+      expect((await t.projects.create({ title: 'Converted', fromSessionId: 'converted-session' })).gitState).toBe('repository')
+      expect((await t.projects.create({ title: 'Already a project', fromSessionId: 'converted-session' })).gitState).toBeUndefined()
+    } finally {
+      await rm(parent, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the project on an init failure and allows a retry', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'dsh-threads-retry-'))
+    let fail = true
+    const t = setup((cwd, args) => {
+      if (fail && args[0] === 'init') return Promise.reject(new Error('permission denied'))
+      return systemGit(cwd, args)
+    })
+    try {
+      const project = await t.projects.create({ title: 'A', folder })
+      await expect(t.projects.initializeGit(project.id)).rejects.toThrow('permission denied')
+      expect(t.store.project(project.id)?.folder).toBe(folder)
+      fail = false
+      await expect(t.projects.initializeGit(project.id)).resolves.toBe('no-commit')
+    } finally {
+      await rm(folder, { recursive: true, force: true })
+    }
+  })
+
+  it('distinguishes missing Git from a missing folder and ambiguous Git metadata', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'dsh-threads-unknown-'))
+    try {
+      const noGit = setup(async () => { throw Object.assign(new Error('git missing'), { code: 'ENOENT' }) })
+      expect((await noGit.projects.create({ title: 'No Git', folder })).gitState).toBe('unavailable')
+      expect((await noGit.projects.create({ title: 'No folder', folder: join(folder, 'nonexistent') })).gitState).toBe('unknown')
+      await mkdir(join(folder, '.git'))
+      const t = setup()
+      const project = await t.projects.create({ title: 'Broken', folder })
+      expect(project.gitState).toBe('unknown')
+      await expect(t.projects.initializeGit(project.id)).rejects.toBeInstanceOf(ProjectError)
+      expect(await readdir(join(folder, '.git'))).toEqual([])
+    } finally {
+      await rm(folder, { recursive: true, force: true })
+    }
+  })
+})
 
 function threadOf(mainSessionId: string, id: string, status: 'idle' | 'running') {
   return {

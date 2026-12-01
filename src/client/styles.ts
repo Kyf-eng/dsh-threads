@@ -97,6 +97,9 @@ body,[class*="dsht-"]{
 .dsht-card{box-sizing:border-box;max-width:640px;margin:8px 0;padding:4px;border:1px solid var(--dsht-line);border-radius:14px;background:var(--dsw-alias-bg-layer-1);box-shadow:0 1px 2px rgba(0,0,0,.04);font-size:13px}
 .dsht-replies{margin-top:10px;width:fit-content;min-width:min(100%,300px)}
 .dsht-card-foot{display:flex;justify-content:flex-end;gap:6px;margin-top:2px;padding:8px 8px 6px;border-top:1px solid var(--dsht-line)}
+.dsht-git-init{position:fixed;z-index:30;inset-inline-end:16px;bottom:max(16px,env(safe-area-inset-bottom));width:min(400px,calc(100vw - 32px));margin:0;box-shadow:0 4px 24px rgba(0,0,0,.13)}
+.dsht-git-init .dsht-card-foot{flex-wrap:wrap}
+.dsht-git-body{display:grid;gap:6px;padding:4px 10px 10px;overflow-wrap:anywhere}
 .dsht-brief{padding-bottom:8px}
 .dsht-brief-text{display:block;width:100%;padding:2px 10px;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;line-height:20px;text-align:left;white-space:pre-wrap;overflow-wrap:anywhere;cursor:pointer;border-radius:8px}
 .dsht-brief-text:focus-visible{outline:2px solid var(--dsht-ring)}

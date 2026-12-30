@@ -7,6 +7,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { finalAssistantOutput } from '@deepseek-ai/dsh-subagent'
 import { randomUUID } from 'node:crypto'
 import { statSync } from 'node:fs'
+import { resolveWorkspaceDirectory, type WorkspaceEnvironmentsLike, type WorkspaceLike } from './compat.ts'
 import type { ThreadAgent, ThreadHost } from './manager.ts'
 import type { ProjectHost, TokenBuckets, WorkspaceInfo } from './projects.ts'
 import { msg } from './messages.ts'
@@ -68,8 +69,11 @@ export interface ReplyHost {
 export function createHost(ctx: Context): ThreadHost & ProjectHost & ReplyHost {
   const live = (sessionId: string): Agent | undefined => ctx.agents.get(sessionId as SessionId)
 
-  const workspaceInfo = (workspace: { id: string; path: string } | undefined): WorkspaceInfo | undefined =>
-    workspace === undefined ? undefined : { id: workspace.id, path: workspace.path }
+  const workspaceDirectory = (workspace: WorkspaceLike): string =>
+    resolveWorkspaceDirectory(workspace, (ctx.workspaceRegistry as unknown as { environments?: WorkspaceEnvironmentsLike }).environments)
+
+  const workspaceInfo = (workspace: WorkspaceLike | undefined): WorkspaceInfo | undefined =>
+    workspace === undefined ? undefined : { id: workspace.id, path: workspaceDirectory(workspace) }
 
   const rename = (sessionId: string, title: string) => {
     const agent = live(sessionId)
@@ -159,7 +163,7 @@ export function createHost(ctx: Context): ThreadHost & ProjectHost & ReplyHost {
 
     async ensureWorkspace(folder, title) {
       const workspace = await ctx.workspaceRegistry.create(folder, title)
-      return { id: workspace.id, path: workspace.path }
+      return { id: workspace.id, path: workspaceDirectory(workspace) }
     },
 
     workspaceOf(sessionId) {
@@ -187,7 +191,8 @@ export function createHost(ctx: Context): ThreadHost & ProjectHost & ReplyHost {
     },
 
     async createWorktree(mainSessionId, name) {
-      const folder = ctx.workspaceRegistry.list().find((candidate) => candidate.sessionIds.includes(mainSessionId as SessionId))?.path
+      const workspace = ctx.workspaceRegistry.list().find((candidate) => candidate.sessionIds.includes(mainSessionId as SessionId))
+      const folder = (workspace === undefined ? undefined : workspaceDirectory(workspace))
         ?? (() => {
           const main = live(mainSessionId)
           return main === undefined ? undefined : optional<WorkingDirectoryLike>(ctx, 'workingDirectory')?.get(main.session)

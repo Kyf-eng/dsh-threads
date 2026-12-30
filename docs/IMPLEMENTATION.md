@@ -683,7 +683,7 @@ M2c 时 DeepSeek Flash 常常不调 `thread_report`（3 个里 2 个），卡片
 
 计划的第二个 PR。
 - **模型**（"通用"页的"模型"分组，照 Claude 的四行）：
-  - 协调器模型和思考强度、讨论串模型和思考强度。下拉用"按钮 + `Menu`"，DSH 没有 Select；选项来自 `models.catalog`（转发 `sessionController.modelCatalog()`），按服务商分组。
+  - 协调器模型和思考强度、讨论串模型和思考强度。下拉用"按钮 + `Menu`"，DSH 没有 Select；选项来自 `models.catalog`（0.2.x 转发 `sessionController.modelCatalog()`，0.4.x 转发 `modelController.catalog()`，见“DSH 0.4 上的兼容”），按服务商分组。
   - 第一项是"默认（当前 DSH 默认模型）"；思考强度只列所选模型支持的档位，第一项是"默认（这个模型的默认档）"。跟随默认时思考强度不可选。
   - 协调器模型改了就立刻对主对话生效；讨论串模型存在项目上，新讨论串开出来、发简报前套用（`manager.openNow`），DSH 用不了这个模型时记一条 warn，照常开串。
 - **不改用户的全局默认模型**：DSH 的 `sessionController.selectModel` 会顺带把选择存成"新会话默认模型"。`agentDefaultModel.saveSelection` 按提交顺序执行，所以先记下原来的默认、调用 `selectModel`、再把原值存回去，结果不变。
@@ -1005,6 +1005,25 @@ v0.1.0 阶段 1 合并后，在 test1 跑完整流程时，主对话没让合并
 - 用户在讨论串**还没回报**时停掉 DSH 开的这一轮：这一轮不算一轮，所以讨论串不会被记成“已停止”，下一个后台任务结束时它还能回报。回报之后停的，会按“已停止”结算。
 - 没有“进行中”这种回报状态：后台任务没结束就结束一轮的讨论串，第一份回报只能用现有的四种状态之一，靠摘要说明结果还没出来。
 
+#### DSH 0.4 上的兼容（2026-12-30，分支 `fix/dsh-0.4-compatibility`）
+
+本机桌面版升到 DSH 0.4.0-rc.2 后，插件被 `engines.dsh` 拒绝（`incompatible-version`，原来是 `>=0.2.1-rc.2 <0.3.0`）。对照 0.4.0-rc.x 的升级指南和安装包源码，插件真正用到的接口里有两处被移除：
+
+- **`Workspace.path` 没了**（`workspace` 存储域升到版本 3，目录移进工作区的环境）：`workspaceRegistry.list()` / `create()` 返回的工作区只有 `defaultEnvironmentId`。改成 `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)`；0.2.x 没有 `environments` 时仍读 `workspace.path`（`src/host.ts` 的 `workspaceDirectory`）。
+- **`sessionController.modelCatalog()` 没了**：模型目录改在设置控制器的 `modelController` 服务上（`modelController.catalog()`，返回的 `{ default, groups }` 形状不变）。`models.catalog` 先试旧的 `sessionController.modelCatalog`，没有再用 `modelController.catalog()`。
+- 只变类型的：消息来源 kind 的声明从 `@deepseek-ai/dsh-llm` 移到 `@deepseek-ai/dsh-llm/types`（`src/source.ts`）；devDependencies 升到 `0.4.0-rc.1`（加 `@deepseek-ai/dsh-error`，`dsh-typert-protocol` 的 peer，类型检查需要）。
+- 其余依赖逐项对照过 0.4.0-rc.x：`agent/created`、`agent/disposed`、`agent/inbox/inserted`、`agent/pre-step`、`agent/status`、`system-prompt/assemble` 事件，`defineTool`、`defineDomain`/`domainTable`、`boundContextSummary`/`createUserMessage`、`finalAssistantOutput`，`ctx.commands.register`、`sessionController.create/selectModel/projections/resolveAgent`、`workspaceRegistry.archiveSession/unarchiveSession/archivedSessionIds`、`agents.get/list`，以及客户端注入的服务和所有 slot 名都还在；`ctx.on(..., { prepend: true })` 的写法本来就是对象形式。
+
+`engines.dsh` 改成 `>=0.2.1-rc.2 <0.3.0 || ^0.4.0-rc.1`：0.2.x 走上面的回退，0.4.x 走新接口，0.3.x 没有验证过所以不含。peerDependencies 的四个 DSH 包同步成同一个范围。
+
+**实测**（本机 Desktop，DSH 0.4.0-rc.2，profile 里还有别的插件）：
+
+- `npm run check`：类型检查、测试（216 个）、构建全过，`dist/` 已重建。
+- 卸掉注册表版 0.3.0，改成 `link:` 安装本分支后，插件页显示 0.3.0-local.1，bundle `enabled`，插件行 `include:dsh-threads` 的 `fiberPhase` 是 `active`（不再有 `incompatible-version`）。
+- 客户端：`dsh-threads.chat.conversation` slot 出现在活动页面的 slot 树里；宿主路由 `POST /api/dsh-threads` 存在（不带页面 cookie 时按宿主的规则返回 401）。
+- 数据文件 `~/.dsh/storages/dsh_threads.json` 没有动（切换前备份过）。
+- **没走的**：完整的隔离原版 DSH 0.4 冒烟清单（§七 的项目创建、`/thread`、worktree、审批、停止、归档、模型菜单、项目设置、手机宽度）没有做；0.2.x 的回退路径只在源码里保留了 `environments` 缺失时的 `workspace.path` 分支，这一轮没有在 0.2.x 上重新安装验证。
+
 ## 六、验证
 
 1. 本地自动检查：`npm run typecheck && npm test && npm run build`，全部通过；`dist/` 里的 `client.js` 以 `window.__ModuleLoader__.load(` 开头。
@@ -1031,7 +1050,7 @@ v0.1.0 阶段 1 合并后，在 test1 跑完整流程时，主对话没让合并
 
 ## 七、依赖的 DSH 内部行为和升级冒烟清单
 
-下面这些不是 DSH 公开承诺的接口，是读 0.2.1-rc.2 源码或实测得出的；0.2.2-rc.1 逐行对照过源码，仍然成立（见“DSH 0.2.2-rc.1 上的冒烟测试”）。DSH 升级后最先坏的就是它们，每次换 DSH 版本都按第二张表走一遍。
+下面这些不是 DSH 公开承诺的接口，是读 0.2.1-rc.2 源码或实测得出的；0.2.2-rc.1 逐行对照过源码，仍然成立（见“DSH 0.2.2-rc.1 上的冒烟测试”）；0.4.0-rc.x 的变化见“DSH 0.4 上的兼容”。DSH 升级后最先坏的就是它们，每次换 DSH 版本都按第二张表走一遍。
 
 | 依赖 | 用在哪里 | 坏了会怎样 |
 | --- | --- | --- |
@@ -1051,6 +1070,8 @@ v0.1.0 阶段 1 合并后，在 test1 跑完整流程时，主对话没让合并
 | 命令记成 `command/run`（`name`、`args`）和 `command/done`（`kind`、`text`，没有命令名），DSH 画成一行；聊天视图只要有一个不是 `command` 的节点就算“有内容”，宿主只在 `turn/start` 时把会话从 blank 改掉，只有命令的对话停在欢迎页 | `threadCommandDefinition`：`/thread` 那一行下面的讨论串卡片，也让新项目第一条 `/thread` 离开欢迎页；讨论串编号从 `/thread` 自己的回复里读 | 卡片不出现，新项目第一条 `/thread` 又像没反应 |
 | `agent.inject` 的消息留在收件箱，直到主对话下一轮；这期间退出 DSH 会提示“任务将会中断” | 安静回报（用户自己聊的、被停止的轮次） | 只是提示，回报已写进日志 |
 | `workspaceRegistry.archiveSession(id, { stopActivity: false })` 在会话运行时抛错；归档的会话从侧栏消失、不能运行 | 归档项目、归档讨论串 | 归档时把运行中的讨论串一起停掉，或者归档失败 |
+| 工作区的目录：0.2.x 在 `Workspace.path`，0.4.0 起在 `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)`（`workspace` 存储域版本 3） | `src/host.ts` 的 `workspaceDirectory`：有 `environments` 用新接口，否则读 `path`；项目文件夹、worktree 和项目卡片都从这里拿 | 新项目存不到文件夹、worktree 找不到项目目录 |
+| 模型目录：0.2.x 在 `sessionController.modelCatalog()`，0.4.0 起在 `modelController.catalog()`（返回 `{ default, groups }`） | `models.catalog` 先试旧接口，没有再用 `modelController.catalog()` | 项目设置里的模型下拉为空或报错 |
 | `sessionController.projections({ sessionId })` 的 `values.tokenUsage`（会话没加载也能读） | 项目设置里的“使用情况” | 用量全是 0 |
 | `connection.fetch.register` 只放行 owner principal；桌面版 `dsh-app://app/*` 带 cookie 转发 | 浏览器 ↔ 宿主的唯一通道 `POST /api/dsh-threads` | 整个界面拿不到数据 |
 | 插槽名和作用域（`CLIENT_SLOT_API`）：`sidebar.panellist`、`main`、`shell.overlay`、`sidebar.right.pane.tab`、`conversation.session.header.actions`、`conversation.chat.node`、`conversation.chat.turnTail`、`conversation.input.dock`、`conversation.composer`、`sidebar.workspaces.session.menu.item`（0.2.2 起是“旧式”菜单插槽，排在归档之前） | 浏览器端所有入口 | 对应的入口不显示 |

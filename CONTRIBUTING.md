@@ -6,7 +6,7 @@ Read the design before changing behaviour.
 
 ## Setup
 
-Node ≥ 22.19 and DeepSeek Harness 0.2.x.
+Node ≥ 22.19 and DeepSeek Harness 0.2.x or 0.4.x.
 
 ```sh
 npm install

@@ -1,4 +1,5 @@
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-llm/types'
 
 /** Message source kind for everything this plugin puts into a session inbox. */
 export const SOURCE_KIND = 'dsh-threads'
@@ -33,7 +34,7 @@ export interface NoticeMeta {
   wake: boolean
 }
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'dsh-threads': { kind: 'dsh-threads'; role?: NoticeRole; threads?: ThreadCardInfo[]; wake?: boolean } & ContextFormed
   }

@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import pkg from '../package.json' with { type: 'json' }
 import { apiHandlers } from './api.ts'
 import { registerThreadCommand } from './command.ts'
+import { resolveModelCatalog } from './compat.ts'
 import { Config } from './config.ts'
 import './dsh-types.ts'
 import { createHost } from './host.ts'
@@ -78,7 +79,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       thread: (id) => store.thread(id),
       threads: () => store.threads(),
       plugin: { name: pkg.name, version: pkg.version },
-      modelCatalog: () => ctx.sessionController.modelCatalog(),
+      modelCatalog: () => resolveModelCatalog(
+        ctx.sessionController as unknown as { modelCatalog?(): Promise<unknown> },
+        optional<{ catalog(): Promise<unknown> }>(ctx, 'modelController'),
+      ),
       lastReply: (sessionId) => host.lastReply(sessionId),
     })) as () => void, 'dsh-threads: /api/dsh-threads')
   })

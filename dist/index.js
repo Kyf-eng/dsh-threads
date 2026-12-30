@@ -2212,6 +2212,25 @@ async function cleanup(manager, mainSessionId, confirmed) {
 		text: (await manager.cleanupWorktrees(mainSessionId)).join("\n")
 	};
 }
+// src/compat.ts
+/**
+* The folder a workspace belongs to. DSH 0.4 moved it from `Workspace.path` into the default
+* environment (`workspaceRegistry.environments.mainDirectory`); 0.2.x only has `path`.
+*/
+function resolveWorkspaceDirectory(workspace, environments) {
+	if (environments !== void 0 && workspace.defaultEnvironmentId !== void 0) return environments.mainDirectory(workspace.defaultEnvironmentId);
+	if (workspace.path !== void 0) return workspace.path;
+	throw new Error("dsh-threads: workspace has neither an environment nor a path");
+}
+/**
+* DSH's model catalog for the model menus. 0.2.x keeps it on `sessionController.modelCatalog()`;
+* 0.4 removed that method and serves the same `{ default, groups }` from the settings controller's
+* `modelController.catalog()`.
+*/
+function resolveModelCatalog(sessionController, modelController) {
+	if (typeof sessionController.modelCatalog === "function") return sessionController.modelCatalog();
+	return modelController === void 0 ? Promise.resolve(null) : modelController.catalog();
+}
 // src/config.ts
 const Config = z$1.object({
 	maxRunning: z$1.natural().min(1).default(3).description("How many threads one main conversation may run at once."),
@@ -2277,9 +2296,10 @@ function wrapAgent(agent) {
 }
 function createHost(ctx) {
 	const live = (sessionId) => ctx.agents.get(sessionId);
+	const workspaceDirectory = (workspace) => resolveWorkspaceDirectory(workspace, ctx.workspaceRegistry.environments);
 	const workspaceInfo = (workspace) => workspace === void 0 ? void 0 : {
 		id: workspace.id,
-		path: workspace.path
+		path: workspaceDirectory(workspace)
 	};
 	const rename = (sessionId, title) => {
 		const agent = live(sessionId);
@@ -2353,7 +2373,7 @@ function createHost(ctx) {
 			const workspace = await ctx.workspaceRegistry.create(folder, title);
 			return {
 				id: workspace.id,
-				path: workspace.path
+				path: workspaceDirectory(workspace)
 			};
 		},
 		workspaceOf(sessionId) {
@@ -2375,7 +2395,8 @@ function createHost(ctx) {
 			presets.set(thread.session, preset);
 		},
 		async createWorktree(mainSessionId, name) {
-			const folder = ctx.workspaceRegistry.list().find((candidate) => candidate.sessionIds.includes(mainSessionId))?.path ?? (() => {
+			const workspace = ctx.workspaceRegistry.list().find((candidate) => candidate.sessionIds.includes(mainSessionId));
+			const folder = (workspace === void 0 ? void 0 : workspaceDirectory(workspace)) ?? (() => {
 				const main = live(mainSessionId);
 				return main === void 0 ? void 0 : optional(ctx, "workingDirectory")?.get(main.session);
 			})();
@@ -3188,7 +3209,7 @@ async function apply(ctx, config) {
 				name: name$1,
 				version
 			},
-			modelCatalog: () => ctx.sessionController.modelCatalog(),
+			modelCatalog: () => resolveModelCatalog(ctx.sessionController, optional(ctx, "modelController")),
 			lastReply: (sessionId) => host.lastReply(sessionId)
 		})), "dsh-threads: /api/dsh-threads");
 	});
